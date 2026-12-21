@@ -1,0 +1,40 @@
+[package]
+name = "javbot-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "JavBot Telegram bot business logic"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+ferrous-opencc.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+mime.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+pinyin.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+scraper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-normalization.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread", "test-util"] }

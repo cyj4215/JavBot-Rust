@@ -1,0 +1,21 @@
+services:
+  javbot:
+    build: .
+    container_name: javbot
+    restart: unless-stopped
+    stop_grace_period: 2m
+    env_file:
+      - .env
+    environment:
+      SQLITE_PATH: /app/data/javbot.db
+      CALLBACK_DB_PATH: /app/data/callbacks.json
+      COVER_CACHE_DIR: /app/data/covers
+      HEALTHCHECK_HEARTBEAT: /app/data/heartbeat
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "javbot", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s

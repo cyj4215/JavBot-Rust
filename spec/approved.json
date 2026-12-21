@@ -1,0 +1,9 @@
+{
+  "schema": "rust-anything/spec-approved@1",
+  "cases": {
+    "version": {
+      "hash": "61f3ca4e1c9cde644b642b9afbd18305cd9304e7c43eb325578e4d8739aa837d",
+      "at": "2026-12-21T04:42:54Z"
+    }
+  }
+}
