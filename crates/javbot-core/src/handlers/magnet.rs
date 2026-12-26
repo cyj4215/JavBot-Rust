@@ -1,16 +1,26 @@
 use crate::activity::SessionForm;
 use crate::app::AppState;
 use crate::formatters::format_magnet_summary;
-use crate::formatters::ui::TranslateFn;
+use crate::formatters::ui::{TranslateFn, rich_para};
 use crate::handlers::common::{lang_for_update, lang_for_user, magnet_prompt, make_translator};
 use crate::handlers::search::parse_decimal_i64;
 use crate::navigation::encode_nav;
 use crate::telegram::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update};
 use crate::util::av_code::split_av_query;
 use crate::util::html::escape_html;
-use crate::util::text::normalize_name;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Insert a cache/stale note as its own `<p><i>…</i></p>` block right after the
+/// summary card's `<h3>…</h3>` title.
+fn insert_note_after_title(html: &str, note: &str) -> String {
+    let block = rich_para(&format!("<i>{note}</i>"));
+    if let Some(pos) = html.find("</h3>") {
+        let cut = pos + "</h3>".len();
+        return format!("{}\n\n{}{}", &html[..cut], block, &html[cut..]);
+    }
+    format!("{}\n\n{html}", block)
+}
 
 pub async fn run_magnet_reply(
     state: &Arc<AppState>,
@@ -24,6 +34,9 @@ pub async fn run_magnet_reply(
     let lang = lang_for_user(state, user_id).await;
     let trans = make_translator(state, &lang);
     let t: TranslateFn<'_> = &trans;
+
+    // Best-effort typing feedback while the magnet sources are queried.
+    let _ = state.telegram.send_chat_action(msg.chat.id, "typing").await;
 
     let waiting = match state
         .telegram
@@ -68,12 +81,6 @@ pub async fn run_magnet_reply(
         .favorites
         .increment_stat("total_magnet_searches", 1)
         .await;
-    if let Some(uid) = user_id {
-        let _ = state
-            .favorites
-            .record_favorite_query(uid, &normalize_name(query))
-            .await;
-    }
 
     let mut detail_lines: Vec<String> = Vec::new();
     if let Some(meta) = av_meta.as_ref()
@@ -84,12 +91,12 @@ pub async fn run_magnet_reply(
             state.service.i18n.t("magnet_detail_title", &lang)
         ));
         detail_lines.push(format!(
-            "<b>{}</b><code>{}</code>",
+            "<b>{}</b>  <code>{}</code>",
             state.service.i18n.t("magnet_av_id_label", &lang),
             escape_html(&meta.id)
         ));
         detail_lines.push(format!(
-            "<b>{}</b>{}",
+            "<b>{}</b>  {}",
             state.service.i18n.t("magnet_title_label", &lang),
             escape_html(&meta.title)
         ));
@@ -97,7 +104,7 @@ pub async fn run_magnet_reply(
         let date = meta.date.as_str();
         if !date.is_empty() && date != "未知" && date != unknown {
             detail_lines.push(format!(
-                "<b>{}</b>{}",
+                "<b>{}</b>  {}",
                 state.service.i18n.t("magnet_date_label", &lang),
                 escape_html(date)
             ));
@@ -110,12 +117,10 @@ pub async fn run_magnet_reply(
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("、");
-            detail_lines.push(format!(
-                "<b>{}</b>",
-                state
-                    .service
-                    .i18n
-                    .tf("magnet_stars", &lang, &[&escape_html(&joined)])
+            detail_lines.push(state.service.i18n.tf(
+                "magnet_stars",
+                &lang,
+                &[&escape_html(&joined)],
             ));
         }
     }
@@ -129,17 +134,9 @@ pub async fn run_magnet_reply(
     let (mut text, kb) =
         format_magnet_summary(query, &items, &detail_lines, &filters.label(), empty_key, t);
     if lookup.stale {
-        text = format!(
-            "{}\n\n{}",
-            state.service.i18n.t("magnet_stale_note", &lang),
-            text
-        );
+        text = insert_note_after_title(&text, &state.service.i18n.t("magnet_stale_note", &lang));
     } else if lookup.cached {
-        text = format!(
-            "{}\n\n{}",
-            state.service.i18n.t("magnet_cached_note", &lang),
-            text
-        );
+        text = insert_note_after_title(&text, &state.service.i18n.t("magnet_cached_note", &lang));
     }
 
     if let Some(waiting) = &waiting {
@@ -165,16 +162,21 @@ pub async fn run_magnet_reply(
             meta.url.clone(),
         )]);
     }
-    if let Some(back) = back_nav.filter(|value| !value.is_empty()) {
-        rows.push(vec![InlineKeyboardButton::callback(
-            state.service.i18n.t("nav_back", &lang),
-            back.to_string(),
-        )]);
-    }
-    rows.push(vec![InlineKeyboardButton::callback(
+    let menu_button = InlineKeyboardButton::callback(
         state.service.i18n.t("nav_menu", &lang),
         encode_nav("menu", &[]),
-    )]);
+    );
+    if let Some(back) = back_nav.filter(|value| !value.is_empty()) {
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                state.service.i18n.t("nav_back", &lang),
+                back.to_string(),
+            ),
+            menu_button,
+        ]);
+    } else {
+        rows.push(vec![menu_button]);
+    }
     let keyboard = InlineKeyboardMarkup::new(rows);
 
     let uid = user_id.unwrap_or(0);
@@ -186,7 +188,7 @@ pub async fn run_magnet_reply(
                 &state.telegram,
                 msg,
                 uid,
-                SessionForm::Text,
+                SessionForm::Rich,
                 &text,
                 None,
                 Some(&keyboard),
@@ -195,7 +197,7 @@ pub async fn run_magnet_reply(
     } else {
         state
             .activity
-            .show_text(
+            .show_rich(
                 &state.telegram,
                 q_data,
                 msg,
@@ -211,31 +213,31 @@ pub async fn run_magnet_reply(
     }
 }
 
-pub async fn magnet_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, args: &[String]) {
-    let query = args.join(" ");
-    let query = query.trim();
+/// Standalone magnet commands (`/search`, `/magnet`, `/m`) now return the
+/// retired guidance card instead of searching.
+pub async fn magnet_guidance_reply(state: &Arc<AppState>, update: &Update, msg: &Message) {
     let user_id = update.effective_user().map(|user| user.id);
-    if query.is_empty() {
-        let lang = lang_for_update(state, update).await;
-        let (text, keyboard) = magnet_prompt(state, &lang);
-        if let Err(err) = state
-            .activity
-            .send_replace(
-                &state.telegram,
-                msg,
-                user_id.unwrap_or(0),
-                SessionForm::Text,
-                &text,
-                None,
-                Some(&keyboard),
-            )
-            .await
-        {
-            tracing::error!("magnet prompt failed: {err}");
-        }
-        return;
+    let lang = lang_for_update(state, update).await;
+    let (text, keyboard) = magnet_prompt(state, &lang);
+    if let Err(err) = state
+        .activity
+        .send_replace(
+            &state.telegram,
+            msg,
+            user_id.unwrap_or(0),
+            SessionForm::Rich,
+            &text,
+            None,
+            Some(&keyboard),
+        )
+        .await
+    {
+        tracing::error!("magnet guidance failed: {err}");
     }
-    run_magnet_reply(state, msg, query, user_id, None, None, true).await;
+}
+
+pub async fn magnet_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, _args: &[String]) {
+    magnet_guidance_reply(state, update, msg).await;
 }
 
 pub async fn magnet_action(

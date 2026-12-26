@@ -11,6 +11,7 @@ pub mod handlers;
 pub mod health;
 pub mod healthcheck;
 pub mod image_cache;
+pub mod migration;
 pub mod models;
 pub mod navigation;
 pub mod rate_limiter;

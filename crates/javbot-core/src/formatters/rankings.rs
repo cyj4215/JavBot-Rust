@@ -1,4 +1,4 @@
-use crate::formatters::ui::{TranslateFn, page_header};
+use crate::formatters::ui::{TranslateFn, join_blocks, rich_footer, rich_para, rich_title};
 use crate::models::ActorSearchResult;
 use crate::telegram::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use crate::util::html::escape_html;
@@ -8,6 +8,45 @@ pub const RANK_PAGE_SIZE: usize = 10;
 pub const RANK_SOURCE_PAGE_SIZE: usize = 20;
 pub const RANK_MAX_ENTRIES: usize = RANK_SOURCE_PAGE_SIZE * 5;
 
+/// A ranking row ready for rendering: the underlying star plus an optional
+/// secondary metadata line (for example a rookie's debut date and works count).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RankDisplayEntry {
+    pub star: ActorSearchResult,
+    pub meta: Option<String>,
+}
+
+impl RankDisplayEntry {
+    pub fn from_star(star: ActorSearchResult) -> Self {
+        Self { star, meta: None }
+    }
+}
+
+/// Read-only view over a ranking row so `format_rankings` accepts both plain
+/// `ActorSearchResult` lists and richer `RankDisplayEntry` lists.
+pub trait RankEntryView {
+    fn star(&self) -> &ActorSearchResult;
+    fn meta(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl RankEntryView for ActorSearchResult {
+    fn star(&self) -> &ActorSearchResult {
+        self
+    }
+}
+
+impl RankEntryView for RankDisplayEntry {
+    fn star(&self) -> &ActorSearchResult {
+        &self.star
+    }
+
+    fn meta(&self) -> Option<&str> {
+        self.meta.as_deref()
+    }
+}
+
 pub fn rank_last_page(limit: usize) -> usize {
     if limit == 0 {
         return 1;
@@ -15,35 +54,39 @@ pub fn rank_last_page(limit: usize) -> usize {
     (RANK_MAX_ENTRIES - 1) / limit + 1
 }
 
-pub fn format_rankings(
-    stars: &[ActorSearchResult],
+pub fn format_rankings<T: RankEntryView>(
+    entries: &[T],
     page: usize,
     limit: usize,
     t: TranslateFn<'_>,
     destination: &str,
 ) -> String {
-    if stars.is_empty() {
+    if entries.is_empty() {
         return t("rank_empty", &[]);
     }
-    let icon = if destination == "rank" {
-        "🏆"
+    let title_key = if destination == "rank" {
+        "rank_title"
     } else {
-        "🌱"
+        "rookie_title"
     };
-    let title = format!("{} {}", icon, t(&format!("{destination}_title"), &[]));
     let subtitle = t(&format!("{destination}_source"), &[&page.to_string()]);
-    let mut lines = vec![page_header(&title, Some(&subtitle)), String::new()];
+    let mut blocks = vec![rich_title(&t(title_key, &[]))];
     let start = page.saturating_sub(1) * limit + 1;
-    for (offset, star) in stars.iter().enumerate() {
+    for (offset, entry) in entries.iter().enumerate() {
         let idx = start + offset;
+        let star = entry.star();
         let name = escape_html(&star.name);
-        lines.push(format!("{idx}. <code>{name}</code>"));
+        let mut item = format!("<b>{idx:02}</b>  <code>{name}</code>");
+        if let Some(meta) = entry.meta().map(str::trim).filter(|meta| !meta.is_empty()) {
+            item.push_str(&format!("<br><i>{}</i>", escape_html(meta)));
+        }
+        blocks.push(rich_para(&item));
     }
     if destination == "rank" {
-        lines.push(String::new());
-        lines.push(t("rank_number_hint", &[]));
+        blocks.push(rich_para(&t("rank_number_hint", &[])));
     }
-    lines.join("\n")
+    blocks.push(rich_footer(&subtitle));
+    join_blocks(&blocks)
 }
 
 pub fn build_rank_keyboard(
@@ -91,10 +134,18 @@ pub fn build_rank_keyboard(
     if !nav_row.is_empty() {
         rows.push(nav_row);
     }
-    rows.push(vec![InlineKeyboardButton::callback(
-        t("nav_menu", &[]),
-        nav::encode_nav("menu", &[]),
-    )]);
+    let (other_destination, other_key) = if destination == "rank" {
+        ("rookie", "menu_rookie")
+    } else {
+        ("rank", "menu_rank")
+    };
+    rows.push(vec![
+        InlineKeyboardButton::callback(
+            t(other_key, &[]),
+            nav::encode_nav(other_destination, &[("page", "1")]),
+        ),
+        InlineKeyboardButton::callback(t("nav_menu", &[]), nav::encode_nav("menu", &[])),
+    ]);
     InlineKeyboardMarkup::new(rows)
 }
 
@@ -105,14 +156,16 @@ mod tests {
     fn tf(key: &str, args: &[&str]) -> String {
         let template = match key {
             "rank_empty" => "暂无排行",
-            "rank_title" => "热门排行",
+            "rank_title" => "热门女优排行榜",
+            "rookie_title" => "近期出道女优",
             "rank_source" => "来源第 {} 页",
-            "rookie_title" => "新人",
             "rookie_source" => "新人第 {} 页",
             "rank_number_hint" => "发送序号查看",
             "rank_prev" => "上一页",
             "rank_next" => "下一页",
             "nav_menu" => "主菜单",
+            "menu_rank" => "热门榜",
+            "menu_rookie" => "新人榜",
             other => other,
         };
         let mut out = template.to_string();
@@ -124,27 +177,62 @@ mod tests {
         out
     }
 
+    fn star(name: &str) -> ActorSearchResult {
+        ActorSearchResult {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn empty_and_rank_text() {
-        assert_eq!(format_rankings(&[], 1, 20, &tf, "rank"), "暂无排行");
-        let stars = vec![
-            ActorSearchResult {
-                name: "Actress <A>".to_string(),
-                ..Default::default()
-            },
-            ActorSearchResult {
-                name: "Actress B".to_string(),
-                ..Default::default()
-            },
-        ];
+        assert_eq!(
+            format_rankings(&[] as &[ActorSearchResult], 1, 20, &tf, "rank"),
+            "暂无排行"
+        );
+        let stars = vec![star("Actress <A>"), star("Actress B")];
         let text = format_rankings(&stars, 2, 20, &tf, "rank");
         assert_eq!(
             text,
-            "<b>🏆 热门排行</b>\n<i>来源第 2 页</i>\n━━━━━━━━━━━━━━━━\n\n21. <code>Actress &lt;A&gt;</code>\n22. <code>Actress B</code>\n\n发送序号查看"
+            "<h3>热门女优排行榜</h3>\n\n<p><b>21</b>  <code>Actress &lt;A&gt;</code></p>\n\n<p><b>22</b>  <code>Actress B</code></p>\n\n<p>发送序号查看</p>\n\n<footer>来源第 2 页</footer>"
         );
         let rookie = format_rankings(&stars, 1, 20, &tf, "rookie");
-        assert!(rookie.starts_with("<b>🌱 新人</b>\n<i>新人第 1 页</i>"));
+        assert!(rookie.starts_with("<h3>近期出道女优</h3>\n\n<p><b>01</b>"));
+        assert!(rookie.ends_with("<footer>新人第 1 页</footer>"));
         assert!(!rookie.contains("发送序号查看"));
+    }
+
+    #[test]
+    fn rich_entries_render_rookie_meta_lines() {
+        let entries = vec![
+            RankDisplayEntry {
+                star: star("Actress <A>"),
+                meta: Some("12-30 出道 · 0 部作品".to_string()),
+            },
+            RankDisplayEntry {
+                star: star("Actress B"),
+                meta: None,
+            },
+            RankDisplayEntry {
+                star: star("Actress C"),
+                meta: Some("<b>not markup</b>".to_string()),
+            },
+            RankDisplayEntry {
+                star: star("Actress D"),
+                meta: Some("   ".to_string()),
+            },
+        ];
+        let rookie = format_rankings(&entries, 1, 20, &tf, "rookie");
+        assert_eq!(
+            rookie,
+            "<h3>近期出道女优</h3>\n\n<p><b>01</b>  <code>Actress &lt;A&gt;</code><br><i>12-30 出道 · 0 部作品</i></p>\n\n<p><b>02</b>  <code>Actress B</code></p>\n\n<p><b>03</b>  <code>Actress C</code><br><i>&lt;b&gt;not markup&lt;/b&gt;</i></p>\n\n<p><b>04</b>  <code>Actress D</code></p>\n\n<footer>新人第 1 页</footer>"
+        );
+        let hot = format_rankings(&entries, 1, 20, &tf, "rank");
+        assert!(hot.contains("<br><i>12-30 出道 · 0 部作品</i></p>"));
+        assert!(hot.ends_with("<p>发送序号查看</p>\n\n<footer>来源第 1 页</footer>"));
+        // A page-2 slice keeps global numbering for rich rows too.
+        let page2 = format_rankings(&entries[..1], 2, 10, &tf, "rookie");
+        assert!(page2.contains("<p><b>11</b>  <code>Actress &lt;A&gt;</code>"));
     }
 
     #[test]
@@ -162,8 +250,15 @@ mod tests {
             kb.inline_keyboard[0][0].callback_data.as_deref(),
             Some("nav:page:rank:page:2:limit:20")
         );
+        assert_eq!(kb.inline_keyboard[1].len(), 2);
+        assert_eq!(kb.inline_keyboard[1][0].text, "新人榜");
         assert_eq!(
             kb.inline_keyboard[1][0].callback_data.as_deref(),
+            Some("nav:page:rookie:page:1")
+        );
+        assert_eq!(kb.inline_keyboard[1][1].text, "主菜单");
+        assert_eq!(
+            kb.inline_keyboard[1][1].callback_data.as_deref(),
             Some("nav:page:menu")
         );
 
@@ -175,14 +270,59 @@ mod tests {
             Some("nav:page:rank:page:4:limit:20")
         );
 
+        // Rank pages are clamped to the source-backed last page; no next button there.
+        let kb = build_rank_keyboard(20, 99, false, &tf, "rank", true);
+        assert_eq!(kb.inline_keyboard.len(), 2);
+        assert_eq!(kb.inline_keyboard[0].len(), 1);
+        assert_eq!(
+            kb.inline_keyboard[0][0].callback_data.as_deref(),
+            Some("nav:page:rank:page:4:limit:20")
+        );
+
         let kb = build_rank_keyboard(0, 100, false, &tf, "rank", true);
         assert!(!kb.inline_keyboard.is_empty());
+        assert_eq!(
+            kb.inline_keyboard[0][0].callback_data.as_deref(),
+            Some("nav:page:rank:page:99:limit:1")
+        );
+
         let kb = build_rank_keyboard(20, 1, false, &tf, "rookie", true);
+        assert_eq!(kb.inline_keyboard.len(), 2);
         assert_eq!(
             kb.inline_keyboard[0][0].callback_data.as_deref(),
             Some("nav:page:rookie:page:2:limit:20")
         );
+        assert_eq!(kb.inline_keyboard[1][0].text, "热门榜");
+        assert_eq!(
+            kb.inline_keyboard[1][0].callback_data.as_deref(),
+            Some("nav:page:rank:page:1")
+        );
+        assert_eq!(
+            kb.inline_keyboard[1][1].callback_data.as_deref(),
+            Some("nav:page:menu")
+        );
+
+        // Without a next page only the cross-link row remains (two buttons, one row).
         let kb = build_rank_keyboard(20, 1, false, &tf, "rookie", false);
         assert_eq!(kb.inline_keyboard.len(), 1);
+        assert_eq!(kb.inline_keyboard[0].len(), 2);
+        assert_eq!(kb.inline_keyboard[0][0].text, "热门榜");
+        assert_eq!(
+            kb.inline_keyboard[0][1].callback_data.as_deref(),
+            Some("nav:page:menu")
+        );
+
+        let kb = build_rank_keyboard(20, 2, false, &tf, "rookie", false);
+        assert_eq!(kb.inline_keyboard.len(), 2);
+        assert_eq!(kb.inline_keyboard[0][0].text, "上一页");
+        assert_eq!(
+            kb.inline_keyboard[0][0].callback_data.as_deref(),
+            Some("nav:page:rookie:page:1:limit:20")
+        );
+
+        // Rookie page 0 is guarded to page 1 so prev is never emitted.
+        let kb = build_rank_keyboard(20, 0, false, &tf, "rookie", true);
+        assert_eq!(kb.inline_keyboard.len(), 2);
+        assert_eq!(kb.inline_keyboard[0][0].text, "下一页");
     }
 }

@@ -27,3 +27,5 @@ Thumbs.db
 
 # Tooling metadata
 .rust-anything/
+.serena/
+.impeccable/

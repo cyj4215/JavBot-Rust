@@ -1,15 +1,19 @@
+use crate::activity::SessionForm;
 use crate::app::AppState;
-use crate::formatters::push::{compact_magnet, format_push_notification};
-use crate::handlers::common::{is_allowed, lang_for_update, make_translator, t, tf};
+use crate::formatters::push::{DigestItem, format_digest, format_push_notification};
+use crate::formatters::ui::{join_blocks, nl2br_paras, rich_title};
+use crate::handlers::common::{
+    edit_html_or_send, is_allowed, lang_for_update, make_translator, settings_view, t, tf,
+};
 use crate::models::{MergedWork, PUSH_LEASE_SECONDS, PushDelivery};
+use crate::navigation::encode_nav;
 use crate::telegram::{
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, PhotoInput, TelegramError,
     Update,
 };
-use crate::util::html::escape_html;
 use crate::util::quiet_hours::quiet_now;
+use crate::util::timefmt::now_str;
 use futures_util::stream::{self, StreamExt};
-use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +21,24 @@ use std::time::Duration;
 const MAX_CONCURRENT_QUERIES: usize = 5;
 const PUSH_BATCH_SIZE: usize = 5;
 const PUSH_MODES: [&str; 3] = ["instant", "digest", "off"];
+
+fn effective_push_mode(settings: &crate::db::favorites::PushSettings) -> String {
+    if settings.push_mode.is_empty() {
+        "instant".to_string()
+    } else {
+        settings.push_mode.clone()
+    }
+}
+
+/// Series subscriptions are pushed in both instant and digest mode, unless
+/// the user disabled push or selected the off mode.
+pub fn series_push_mode(settings: &crate::db::favorites::PushSettings) -> Option<String> {
+    if !settings.push_enabled {
+        return None;
+    }
+    let mode = effective_push_mode(settings);
+    if mode == "off" { None } else { Some(mode) }
+}
 
 #[derive(Debug)]
 enum PushSendError {
@@ -101,6 +123,16 @@ async fn deny_callback_push(state: &Arc<AppState>, update: &Update, q: &Callback
     false
 }
 
+fn push_action_keyboard(state: &Arc<AppState>, lang: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(
+            t(state, lang, "menu_settings"),
+            encode_nav("settings", &[]),
+        ),
+        InlineKeyboardButton::callback(t(state, lang, "nav_menu"), encode_nav("menu", &[])),
+    ]])
+}
+
 pub async fn push_toggle_cmd(
     state: &Arc<AppState>,
     update: &Update,
@@ -116,46 +148,21 @@ pub async fn push_toggle_cmd(
     let lang = lang_for_update(state, update).await;
 
     if args.is_empty() {
-        let settings = state.favorites.get_push_settings(user.id).await;
-        let mode = if settings.push_mode.is_empty() {
-            "instant"
-        } else {
-            settings.push_mode.as_str()
-        };
-        let mode_key = match mode {
-            "instant" => "push_mode_instant_btn",
-            "digest" => "push_mode_digest_btn",
-            "off" => "push_mode_off_btn",
-            _ => "push_mode_instant_btn",
-        };
-        let mode_label = t(state, &lang, mode_key);
-        let status_text = tf(state, &lang, "push_status", &[&mode_label]);
-        let keyboard = InlineKeyboardMarkup::new(vec![
-            vec![InlineKeyboardButton::callback(
-                t(state, &lang, "push_mode_instant_btn"),
-                "pushmode:instant",
-            )],
-            vec![InlineKeyboardButton::callback(
-                t(state, &lang, "push_mode_digest_btn"),
-                "pushmode:digest",
-            )],
-            vec![InlineKeyboardButton::callback(
-                t(state, &lang, "push_mode_off_btn"),
-                "pushmode:off",
-            )],
-        ]);
+        let (text, keyboard) = settings_view(state, user.id, &lang).await;
         if let Err(err) = state
-            .telegram
-            .send_message(
-                msg.chat.id,
-                &status_text,
-                Some("HTML"),
+            .activity
+            .send_replace(
+                &state.telegram,
+                msg,
+                user.id,
+                SessionForm::Rich,
+                &text,
+                None,
                 Some(&keyboard),
-                true,
             )
             .await
         {
-            tracing::error!("发送推送状态失败: {err}");
+            tracing::error!("发送推送设置失败: {err}");
         }
         return;
     }
@@ -168,18 +175,42 @@ pub async fn push_toggle_cmd(
         _ => ("", ""),
     };
     if mode.is_empty() {
-        let text = t(state, &lang, "push_usage");
+        let text = join_blocks(&[
+            rich_title(&t(state, &lang, "tag_push")),
+            nl2br_paras(&t(state, &lang, "push_usage")),
+        ]);
+        let keyboard = push_action_keyboard(state, &lang);
         let _ = state
-            .telegram
-            .send_message(msg.chat.id, &text, Some("HTML"), None, true)
+            .activity
+            .send_replace(
+                &state.telegram,
+                msg,
+                user.id,
+                SessionForm::Rich,
+                &text,
+                None,
+                Some(&keyboard),
+            )
             .await;
         return;
     }
     let _ = state.favorites.set_push_mode(user.id, mode).await;
-    let text = t(state, &lang, reply_key);
+    let text = join_blocks(&[
+        rich_title(&t(state, &lang, "tag_push")),
+        nl2br_paras(&t(state, &lang, reply_key)),
+    ]);
+    let keyboard = push_action_keyboard(state, &lang);
     let _ = state
-        .telegram
-        .send_message(msg.chat.id, &text, Some("HTML"), None, true)
+        .activity
+        .send_replace(
+            &state.telegram,
+            msg,
+            user.id,
+            SessionForm::Rich,
+            &text,
+            None,
+            Some(&keyboard),
+        )
         .await;
 }
 
@@ -203,10 +234,6 @@ pub async fn push_mode_callback(state: &Arc<AppState>, update: &Update, q: &Call
             .await;
         return;
     }
-    let _ = state
-        .telegram
-        .answer_callback_query(&q.id, None, false)
-        .await;
     let lang = lang_for_update(state, update).await;
     let mode_key = match mode {
         "instant" => "push_mode_instant_btn",
@@ -214,22 +241,26 @@ pub async fn push_mode_callback(state: &Arc<AppState>, update: &Update, q: &Call
         _ => "push_mode_off_btn",
     };
     let mode_label = t(state, &lang, mode_key);
-    let text = tf(state, &lang, "push_mode_set", &[&mode_label]);
+    let toast = tf(state, &lang, "push_mode_set", &[&mode_label]);
     let user_id = update
         .effective_user()
         .map(|user| user.id)
         .unwrap_or(q.from.id);
     if user_id == 0 {
+        let _ = state
+            .telegram
+            .answer_callback_query(&q.id, None, false)
+            .await;
         return;
     }
     let _ = state.favorites.set_push_mode(user_id, mode).await;
-    if let Some(msg) = q.message.as_ref()
-        && let Err(err) = state
-            .telegram
-            .edit_message_text(msg.chat.id, msg.message_id, &text, Some("HTML"), None, true)
-            .await
-    {
-        tracing::debug!("编辑推送模式消息失败: {err}");
+    let _ = state
+        .telegram
+        .answer_callback_query(&q.id, Some(&toast), false)
+        .await;
+    if let Some(msg) = q.message.as_ref() {
+        let (text, keyboard) = settings_view(state, user_id, &lang).await;
+        edit_html_or_send(state, msg.chat.id, msg.message_id, &text, Some(&keyboard)).await;
     }
 }
 
@@ -239,11 +270,7 @@ async fn check_user_new_works(state: &Arc<AppState>, user_id: i64) -> usize {
         return 0;
     }
     let settings = state.favorites.get_push_settings(user_id).await;
-    let mode = if settings.push_mode.is_empty() {
-        "instant".to_string()
-    } else {
-        settings.push_mode.clone()
-    };
+    let mode = effective_push_mode(&settings);
     if mode == "off" || !settings.push_enabled {
         return 0;
     }
@@ -370,7 +397,7 @@ pub async fn check_and_push_new_works(state: &Arc<AppState>) {
         && new_works_total > 0
     {
         let summary = format!(
-            "📊 推送检查完成\n总用户: {total_users}\n新作品: {new_works_total}\n有更新: {users_with_new_works} 人"
+            "推送检查完成\n总用户: {total_users}\n新作品: {new_works_total}\n有更新: {users_with_new_works} 人"
         );
         if let Err(err) = state
             .telegram
@@ -394,11 +421,7 @@ async fn probe_pending_magnet(
         return 0;
     }
     let settings = state.favorites.get_push_settings(user_id).await;
-    let mode = if settings.push_mode.is_empty() {
-        "instant".to_string()
-    } else {
-        settings.push_mode.clone()
-    };
+    let mode = effective_push_mode(&settings);
     if mode == "off" || !settings.push_enabled {
         return 0;
     }
@@ -489,14 +512,9 @@ pub async fn check_and_push_series_works(state: &Arc<AppState>) {
                 return 0;
             }
             let settings = state.favorites.get_push_settings(user_id).await;
-            let mode = if settings.push_mode.is_empty() {
-                "instant".to_string()
-            } else {
-                settings.push_mode.clone()
-            };
-            if !settings.push_enabled || mode != "instant" {
+            let Some(mode) = series_push_mode(&settings) else {
                 return 0;
-            }
+            };
             let ids: Vec<String> = state
                 .service
                 .get_series_latest_ids(&sub.series_id, 10)
@@ -505,7 +523,7 @@ pub async fn check_and_push_series_works(state: &Arc<AppState>) {
             for av_id in ids {
                 if state
                     .favorites
-                    .enqueue_push_work(user_id, &av_id, "series", &sub.series_id, "instant", None)
+                    .enqueue_push_work(user_id, &av_id, "series", &sub.series_id, &mode, None)
                     .await
                 {
                     discovered += 1;
@@ -590,100 +608,22 @@ async fn send_new_work_notification_inner(
     }
 }
 
-pub async fn send_new_work_notification<W: Borrow<MergedWork>>(
-    state: &Arc<AppState>,
-    user_id: i64,
-    actress_name: &str,
-    work: W,
-) -> Result<Message, TelegramError> {
-    let work = work.borrow();
-    match send_new_work_notification_inner(state, user_id, actress_name, work, None).await {
-        Ok(message) => Ok(message),
-        Err(PushSendError::Telegram(err)) => Err(err),
-        Err(err) => Err(TelegramError::Network(err.to_string())),
-    }
-}
-
 async fn send_digest_message_inner(
     state: &Arc<AppState>,
     user_id: i64,
-    items: &[(String, MergedWork)],
+    items: &[DigestItem],
     guard: Option<&DeliveryGuard<'_>>,
 ) -> Result<Message, PushSendError> {
     let lang = state.favorites.get_user_language(user_id).await;
     let translator = make_translator(state, &lang);
-
-    let mut grouped: Vec<(String, Vec<&MergedWork>)> = Vec::new();
-    for (actress_name, work) in items {
-        if let Some(entry) = grouped.iter_mut().find(|(name, _)| name == actress_name) {
-            entry.1.push(work);
-        } else {
-            grouped.push((actress_name.clone(), vec![work]));
-        }
-    }
-
-    let count = items.len().to_string();
-    let title = translator("push_digest_title", &[&count]);
-    let mut lines = vec![format!("<b>{title}</b>"), String::new()];
-    let mut keyboard_rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
-    for (actress_name, works) in &grouped {
-        lines.push(format!("<b>👩 {}</b>", escape_html(actress_name)));
-        for work in works {
-            let av_id = work.id.as_str();
-            let date = work.date.trim();
-            let title_text: String = work.title.trim().chars().take(40).collect();
-            let mut line = format!("🎬 <code>{}</code>", escape_html(av_id));
-            if !date.is_empty() {
-                line.push_str(&format!("  📅 {}", escape_html(date)));
-            }
-            if !title_text.is_empty() {
-                line.push_str(&format!("  📝 {}", escape_html(&title_text)));
-            }
-            lines.push(line);
-            if let Some(magnet) = work
-                .magnets
-                .iter()
-                .find(|magnet| magnet.magnet.starts_with("magnet:"))
-            {
-                lines.push(format!(
-                    "🧲 <code>{}</code>",
-                    escape_html(&compact_magnet(&magnet.magnet, 280))
-                ));
-            }
-            if !av_id.is_empty() {
-                keyboard_rows.push(vec![InlineKeyboardButton::callback(
-                    translator("search_magnet_for", &[av_id]),
-                    state.callback.act_callback_data("magnet", av_id),
-                )]);
-            }
-        }
-        lines.push(String::new());
-    }
-
-    let text = lines.join("\n");
-    let keyboard = if keyboard_rows.is_empty() {
-        None
-    } else {
-        Some(InlineKeyboardMarkup::new(keyboard_rows))
-    };
+    let date_label = now_str("%Y-%m-%d");
+    let (text, keyboard) = format_digest(items, &date_label, &state.callback, &translator);
     guard_check(guard).await?;
     state
         .telegram
-        .send_message(user_id, &text, Some("HTML"), keyboard.as_ref(), true)
+        .send_card(user_id, &text, Some(&keyboard))
         .await
         .map_err(PushSendError::from)
-}
-
-pub async fn send_digest_message(
-    state: &Arc<AppState>,
-    user_id: i64,
-    items: &[(String, MergedWork)],
-) -> Result<Message, TelegramError> {
-    match send_digest_message_inner(state, user_id, items, None).await {
-        Ok(message) => Ok(message),
-        Err(PushSendError::Telegram(err)) => Err(err),
-        Err(err) => Err(TelegramError::Network(err.to_string())),
-    }
 }
 
 async fn deliver_batch(
@@ -696,7 +636,7 @@ async fn deliver_batch(
         deliveries,
         first,
     };
-    let mut items: Vec<(String, MergedWork)> = Vec::with_capacity(deliveries.len());
+    let mut items: Vec<DigestItem> = Vec::with_capacity(deliveries.len());
     for item in deliveries {
         let work = match item.work.as_ref() {
             Some(work) => work.clone(),
@@ -718,18 +658,21 @@ async fn deliver_batch(
                 }
             }
         };
-        items.push((item.source_name.clone(), work));
+        items.push(DigestItem {
+            source_type: item.source_type.clone(),
+            source_name: item.source_name.clone(),
+            work,
+        });
     }
 
     if first.mode == "digest" {
         send_digest_message_inner(state, first.user_id, &items, Some(&guard)).await
     } else {
-        let (_, work) = &items[0];
         send_new_work_notification_inner(
             state,
             first.user_id,
             &first.source_name,
-            work,
+            &items[0].work,
             Some(&guard),
         )
         .await
@@ -872,4 +815,203 @@ pub async fn check_and_send_digests(state: &Arc<AppState>) {
     }
     state.favorites.release_push_digests(None).await;
     dispatch_push_outbox(state).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BotConfig;
+    use crate::telegram::{Chat, User};
+    use serde_json::{Value, json};
+
+    struct Mock {
+        base_url: String,
+        calls: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_mock() -> Mock {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let calls_bg = calls.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_bg.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = serde_json::from_str::<Value>(&String::from_utf8_lossy(
+                        &buf[header_end..header_end + len],
+                    ))
+                    .unwrap_or(Value::Null);
+                    let first = headers.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let method = path.rsplit('/').next().unwrap_or("").to_string();
+                    calls.lock().push((method.clone(), body.clone()));
+                    let response = json!({
+                        "ok": true,
+                        "result": {"message_id": 50, "chat": {"id": 7, "type": "private"}}
+                    })
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Mock {
+            base_url: format!("http://{addr}"),
+            calls,
+            task,
+        }
+    }
+
+    async fn mock_state(mock: &Mock) -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = BotConfig::test_default(dir.path().join("p.db").to_string_lossy().into_owned());
+        let base = crate::app::AppState::new_for_test(cfg).await.unwrap();
+        let state = Arc::new(AppState {
+            config: base.config.clone(),
+            service: base.service.clone(),
+            favorites: base.favorites.clone(),
+            search_cache: base.search_cache.clone(),
+            callback: base.callback.clone(),
+            telegram: crate::telegram::TelegramClient::new("test-token", "")
+                .unwrap()
+                .with_base_url(mock.base_url.clone()),
+            activity: base.activity.clone(),
+            cover_cache: base.cover_cache.clone(),
+            start_time: base.start_time,
+            start_unix: base.start_unix,
+        });
+        (state, dir)
+    }
+
+    fn update_with(text: &str) -> Update {
+        Update {
+            update_id: 1,
+            message: Some(Message {
+                message_id: 1,
+                chat: Chat {
+                    id: 7,
+                    chat_type: "private".to_string(),
+                    ..Default::default()
+                },
+                from: Some(User {
+                    id: 7,
+                    first_name: "T".to_string(),
+                    language_code: Some("zh".to_string()),
+                    ..Default::default()
+                }),
+                text: Some(text.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn push_usage_and_mode_cards_are_rich_v3() {
+        let mock = start_mock().await;
+        let (state, _dir) = mock_state(&mock).await;
+
+        // Unknown argument → v3 usage card with tag_push title and default keyboard.
+        let update = update_with("/push maybe");
+        push_toggle_cmd(
+            &state,
+            &update,
+            update.message.as_ref().unwrap(),
+            &["maybe".to_string()],
+        )
+        .await;
+        let calls = mock.calls.lock().clone();
+        let sent = calls
+            .iter()
+            .find(|(m, _)| m == "sendRichMessage")
+            .expect("rich send");
+        let html = sent.1["rich_message"]["html"].as_str().unwrap();
+        assert!(html.starts_with("<h3>推送</h3>"), "{html}");
+        assert!(
+            html.contains("<p>用法：<code>/push [on|digest|off]</code></p>"),
+            "{html}"
+        );
+        assert!(!html.contains("〔"), "{html}");
+        let kb = &sent.1["reply_markup"]["inline_keyboard"];
+        assert_eq!(kb[0][0]["callback_data"], json!("nav:page:settings"));
+        assert!(kb[0][0].get("style").is_none());
+        assert!(kb[0][1].get("style").is_none());
+
+        // Valid argument → v3 confirmation card, persisting the mode.
+        mock.calls.lock().clear();
+        let update = update_with("/push off");
+        push_toggle_cmd(
+            &state,
+            &update,
+            update.message.as_ref().unwrap(),
+            &["off".to_string()],
+        )
+        .await;
+        let calls = mock.calls.lock().clone();
+        let sent = calls
+            .iter()
+            .find(|(m, _)| m == "sendRichMessage")
+            .expect("rich send");
+        let html = sent.1["rich_message"]["html"].as_str().unwrap();
+        assert!(html.starts_with("<h3>推送</h3>"), "{html}");
+        assert!(html.contains("<p>"), "{html}");
+        assert!(!html.contains("〔"), "{html}");
+        assert_eq!(state.favorites.get_push_settings(7).await.push_mode, "off");
+        // send_replace on a fresh message sends rich; the old session message is deleted.
+        assert!(calls.iter().any(|(m, _)| m == "deleteMessage"));
+    }
 }

@@ -1,14 +1,23 @@
 use crate::callback::CallbackStore;
-use crate::formatters::ui::TranslateFn;
+use crate::formatters::ui::{
+    TranslateFn, join_blocks, join_meta, rich_footer, rich_para, rich_title, truncate_chars,
+};
 use crate::models::MergedWork;
+use crate::navigation::encode_nav;
 use crate::telegram::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use crate::util::html::escape_html;
+use crate::util::timefmt::fmt_date;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use url::Url;
 
 const TITLE_MAX: usize = 200;
 const UNKNOWN_DATE: &str = "未知";
+const DIGEST_GROUP_ACTRESS_MAX: usize = 30;
+const DIGEST_GROUP_SERIES_MAX: usize = 24;
+const DIGEST_ID_MAX: usize = 24;
+const DIGEST_DATE_MAX: usize = 16;
+const DIGEST_TITLE_MAX: usize = 48;
 
 static BTIH_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)btih:([0-9a-zA-Z]+)").expect("valid btih regex"));
@@ -53,9 +62,11 @@ pub fn format_push_notification(
     let title_raw: String = work.title.trim().chars().take(TITLE_MAX).collect();
     let date = work.date.trim();
 
+    // Title-first: bold heading, then actress name and work code; no shelf tag.
     let mut lines = vec![
-        t("push_title", &[]),
-        format!("<b>🎬 <code>{}</code></b>", escape_html(&av_id)),
+        format!("<b>{}</b>", t("push_title", &[])),
+        format!("<b>{}</b>", escape_html(actress_name)),
+        format!("<b><code>{}</code></b>", escape_html(&av_id)),
     ];
     if !title_raw.is_empty() {
         lines.push(format!(
@@ -63,17 +74,9 @@ pub fn format_push_notification(
             escape_html(&title_raw)
         ));
     }
-
-    let mut tags = vec![escape_html(&t("push_actress_tag", &[actress_name]))];
     if !date.is_empty() && date != UNKNOWN_DATE {
-        tags.push(escape_html(&t("push_date_tag", &[date])));
+        lines.push(format!("<i>{}</i>", escape_html(date)));
     }
-    lines.push(
-        tags.iter()
-            .map(|tag| format!("<code>{tag}</code>"))
-            .collect::<Vec<_>>()
-            .join("　"),
-    );
 
     let magnets: Vec<&crate::models::MagnetLink> = work
         .magnets
@@ -82,34 +85,196 @@ pub fn format_push_notification(
         .collect();
     if !magnets.is_empty() {
         lines.push(String::new());
-        lines.push(t("push_magnet_hdr", &[]));
+        lines.push(format!("<b>{}</b>", t("push_magnet_hdr", &[])));
         lines.push(format!(
             "<code>{}</code>",
             escape_html(&compact_magnet(&magnets[0].magnet, 280))
         ));
         if magnets.len() > 1 {
-            lines.push(t("push_magnet_more", &[&(magnets.len() - 1).to_string()]));
+            lines.push(format!(
+                "<i>{}</i>",
+                t("push_magnet_more", &[&(magnets.len() - 1).to_string()])
+            ));
         }
     }
 
-    let mut row = vec![
-        InlineKeyboardButton::callback(
-            t("search_magnet_for", &[&av_id]),
-            callback.act_callback_data("magnet", &av_id),
-        ),
-        InlineKeyboardButton::callback(
-            t("push_query_btn", &[actress_name]),
-            callback.act_callback_data("favquery", actress_name),
-        ),
-    ];
+    let mut detail_row = vec![InlineKeyboardButton::callback(
+        t("push_query_btn", &[actress_name]),
+        callback.act_callback_data("favquery", actress_name),
+    )];
     if !work.url.is_empty() && work.url.chars().count() <= 256 && is_valid_url(&work.url) {
-        row.push(InlineKeyboardButton::url(
+        detail_row.push(InlineKeyboardButton::url(
             t("push_detail_btn", &[]),
             work.url.clone(),
         ));
     }
+    let keyboard = InlineKeyboardMarkup::new(vec![
+        detail_row,
+        vec![InlineKeyboardButton::callback(
+            t("search_magnet_for", &[&av_id]),
+            callback.act_callback_data("magnet", &av_id),
+        )],
+    ]);
 
-    (lines.join("\n"), InlineKeyboardMarkup::new(vec![row]))
+    (lines.join("\n"), keyboard)
+}
+
+#[derive(Debug, Clone)]
+pub struct DigestItem {
+    pub source_type: String,
+    pub source_name: String,
+    pub work: MergedWork,
+}
+
+/// Display date for a digest work; empty and `未知` are treated as missing.
+fn digest_work_date(work: &MergedWork) -> Option<String> {
+    let raw = work.date.trim();
+    if raw.is_empty() || raw == UNKNOWN_DATE {
+        return None;
+    }
+    let formatted = fmt_date(Some(raw));
+    if formatted.is_empty() || formatted == UNKNOWN_DATE {
+        None
+    } else {
+        Some(formatted)
+    }
+}
+
+fn digest_work_cmp(left: &MergedWork, right: &MergedWork) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (digest_work_date(left), digest_work_date(right)) {
+        (Some(left_date), Some(right_date)) => right_date.cmp(&left_date),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+struct DigestGroup<'a> {
+    source_type: &'a str,
+    source_name: &'a str,
+    works: Vec<&'a MergedWork>,
+}
+
+/// Build the daily digest index card: title first, one numbered paragraph per
+/// favorite actress or subscribed series with a `<br>`-joined work line per
+/// work, and a footer hint above a two-column magnet keyboard with the
+/// collection/menu row.
+pub fn format_digest(
+    items: &[DigestItem],
+    date_label: &str,
+    callback: &CallbackStore,
+    t: TranslateFn<'_>,
+) -> (String, InlineKeyboardMarkup) {
+    let mut groups: Vec<DigestGroup<'_>> = Vec::new();
+    for item in items {
+        let source_type = item.source_type.as_str();
+        let source_name = item.source_name.as_str();
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group.source_type == source_type && group.source_name == source_name)
+        {
+            group.works.push(&item.work);
+        } else {
+            groups.push(DigestGroup {
+                source_type,
+                source_name,
+                works: vec![&item.work],
+            });
+        }
+    }
+    for group in &mut groups {
+        group
+            .works
+            .sort_by(|left, right| digest_work_cmp(left, right));
+    }
+    groups.sort_by_key(|group| usize::from(group.source_type != "favorite"));
+
+    let favorite_groups = groups
+        .iter()
+        .filter(|group| group.source_type == "favorite")
+        .count();
+    let series_groups = groups
+        .iter()
+        .filter(|group| group.source_type == "series")
+        .count();
+
+    let mut meta = vec![date_label.trim().to_string()];
+    if favorite_groups > 0 {
+        meta.push(t(
+            "push_digest_actress_count",
+            &[&favorite_groups.to_string()],
+        ));
+    }
+    if series_groups > 0 {
+        meta.push(t("push_digest_series_count", &[&series_groups.to_string()]));
+    }
+    let meta = join_meta(&meta);
+
+    let mut blocks = vec![rich_title(&t(
+        "push_digest_title",
+        &[&items.len().to_string()],
+    ))];
+    if !meta.is_empty() {
+        blocks.push(rich_para(&format!("<i>{meta}</i>")));
+    }
+
+    let mut buttons: Vec<InlineKeyboardButton> = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        let label = if group.source_type == "series" {
+            let name = truncate_chars(group.source_name.trim(), DIGEST_GROUP_SERIES_MAX);
+            escape_html(&t("push_digest_series_group", &[&name]))
+        } else {
+            escape_html(&truncate_chars(
+                group.source_name.trim(),
+                DIGEST_GROUP_ACTRESS_MAX,
+            ))
+        };
+        let mut group_body = format!("<b>{:02}</b>  <b>{label}</b>", index + 1);
+
+        for work in &group.works {
+            let raw_id = work.id.trim();
+            let id_label = if raw_id.is_empty() {
+                t("push_unknown", &[])
+            } else {
+                truncate_chars(raw_id, DIGEST_ID_MAX)
+            };
+            let mut segments = vec![format!("<code>{}</code>", escape_html(&id_label))];
+            if let Some(date) = digest_work_date(work) {
+                segments.push(format!(
+                    "<i>{}</i>",
+                    escape_html(&truncate_chars(&date, DIGEST_DATE_MAX))
+                ));
+            }
+            let raw_title = work.title.trim();
+            if !raw_title.is_empty() {
+                segments.push(escape_html(&truncate_chars(raw_title, DIGEST_TITLE_MAX)));
+            }
+            group_body.push_str("<br>");
+            group_body.push_str(&segments.join("  "));
+
+            let av_id = work.id.trim();
+            buttons.push(InlineKeyboardButton::callback(
+                t("search_magnet_for", &[av_id]),
+                callback.act_callback_data("magnet", av_id),
+            ));
+        }
+        blocks.push(rich_para(&group_body));
+    }
+
+    blocks.push(rich_footer(&t("push_digest_hint", &[])));
+
+    let mut keyboard_rows: Vec<Vec<InlineKeyboardButton>> =
+        buttons.chunks(2).map(|chunk| chunk.to_vec()).collect();
+    keyboard_rows.push(vec![
+        InlineKeyboardButton::callback(t("menu_collection", &[]), "hub:collection".to_string()),
+        InlineKeyboardButton::callback(t("nav_menu", &[]), encode_nav("menu", &[])),
+    ]);
+
+    (
+        join_blocks(&blocks),
+        InlineKeyboardMarkup::new(keyboard_rows),
+    )
 }
 
 #[cfg(test)]
@@ -121,8 +286,14 @@ mod tests {
         let template = match key {
             "push_title" => "NEW",
             "push_unknown" => "?",
-            "push_actress_tag" => "👩 {}",
-            "push_date_tag" => "📅 {}",
+
+            "push_digest_title" => "DIGEST {}",
+            "push_digest_actress_count" => "{} actresses",
+            "push_digest_series_count" => "{} series",
+            "push_digest_series_group" => "SERIES {}",
+            "push_digest_hint" => "HINT",
+            "menu_collection" => "COLLECTION",
+            "nav_menu" => "MENU",
             "push_detail_btn" => "DETAIL",
             "search_magnet_for" => "MAG {}",
             "push_query_btn" => "Q {}",
@@ -158,25 +329,31 @@ mod tests {
         let (caption, kb) = format_push_notification("TestActress", &work, &store, &tf);
         assert_eq!(
             caption,
-            "NEW\n<b>🎬 <code>TEST-001</code></b>\n<blockquote>Test Title</blockquote>\n<code>👩 TestActress</code>　<code>📅 2026-07-01</code>"
+            "<b>NEW</b>\n<b>TestActress</b>\n<b><code>TEST-001</code></b>\n<blockquote>Test Title</blockquote>\n<i>2026-07-01</i>"
         );
-        let row = &kb.inline_keyboard[0];
-        assert_eq!(row.len(), 3);
+        let detail_row = &kb.inline_keyboard[0];
+        assert_eq!(detail_row.len(), 2);
         assert!(
-            row[0]
-                .callback_data
-                .as_deref()
-                .unwrap()
-                .starts_with("act:magnet:")
-        );
-        assert!(
-            row[1]
+            detail_row[0]
                 .callback_data
                 .as_deref()
                 .unwrap()
                 .starts_with("act:favquery:")
         );
-        let token = row[0]
+        assert_eq!(
+            detail_row[1].url.as_deref(),
+            Some("https://example.com/work/TEST-001")
+        );
+        let magnet_row = &kb.inline_keyboard[1];
+        assert_eq!(magnet_row.len(), 1);
+        assert!(
+            magnet_row[0]
+                .callback_data
+                .as_deref()
+                .unwrap()
+                .starts_with("act:magnet:")
+        );
+        let token = magnet_row[0]
             .callback_data
             .as_deref()
             .unwrap()
@@ -185,10 +362,6 @@ mod tests {
         assert_eq!(
             store.resolve_callback("magnet", token, false).as_deref(),
             Some("TEST-001")
-        );
-        assert_eq!(
-            row[2].url.as_deref(),
-            Some("https://example.com/work/TEST-001")
         );
     }
 
@@ -213,7 +386,8 @@ mod tests {
         let (caption, kb) = format_push_notification("TestActress", &work, &store, &tf);
         assert!(caption.contains("<code>magnet:?xt=urn:btih:ABCDEF</code>"));
         assert!(!caption.contains("tracker1.example"));
-        assert_eq!(kb.inline_keyboard[0].len(), 2);
+        assert_eq!(kb.inline_keyboard[0].len(), 1);
+        assert_eq!(kb.inline_keyboard[1].len(), 1);
     }
 
     #[test]
@@ -229,7 +403,8 @@ mod tests {
         assert!(!caption.contains("<script>"));
         assert!(caption.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(caption.contains("A&amp;B"));
-        assert_eq!(kb.inline_keyboard[0].len(), 2);
+        assert_eq!(kb.inline_keyboard[0].len(), 1);
+        assert_eq!(kb.inline_keyboard[1].len(), 1);
 
         let unknown = MergedWork {
             id: "".to_string(),
@@ -238,9 +413,10 @@ mod tests {
         };
         let (caption, kb) = format_push_notification("TestActress", &unknown, &store, &tf);
         assert!(caption.contains("<code>?</code>"));
-        assert!(!caption.contains("📅"));
+        assert!(!caption.contains("2026"));
         assert!(!caption.contains("<blockquote>"));
-        assert_eq!(kb.inline_keyboard[0].len(), 2);
+        assert_eq!(kb.inline_keyboard[0].len(), 1);
+        assert_eq!(kb.inline_keyboard[1].len(), 1);
 
         for bad_url in ["javascript:alert(1)", "https://", "http:// ", ""] {
             let work = MergedWork {
@@ -249,7 +425,7 @@ mod tests {
                 ..Default::default()
             };
             let (_, kb) = format_push_notification("TestActress", &work, &store, &tf);
-            assert_eq!(kb.inline_keyboard[0].len(), 2, "{bad_url}");
+            assert_eq!(kb.inline_keyboard[0].len(), 1, "{bad_url}");
             assert!(kb.inline_keyboard[0].iter().all(|b| b.url.is_none()));
         }
     }
@@ -273,5 +449,323 @@ mod tests {
             "magnet:?xt=urn:btih:XYZ"
         );
         assert_eq!(compact_magnet("short", 10), "short");
+    }
+
+    fn digest_item(
+        source_type: &str,
+        source_name: &str,
+        id: &str,
+        date: &str,
+        title: &str,
+    ) -> DigestItem {
+        DigestItem {
+            source_type: source_type.to_string(),
+            source_name: source_name.to_string(),
+            work: MergedWork {
+                id: id.to_string(),
+                date: date.to_string(),
+                title: title.to_string(),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn work_button_labels(kb: &InlineKeyboardMarkup) -> Vec<String> {
+        let rows = &kb.inline_keyboard;
+        rows[..rows.len() - 1]
+            .iter()
+            .flatten()
+            .map(|button| button.text.clone())
+            .collect()
+    }
+
+    fn magnet_ids(store: &CallbackStore, kb: &InlineKeyboardMarkup) -> Vec<String> {
+        let rows = &kb.inline_keyboard;
+        rows[..rows.len() - 1]
+            .iter()
+            .flatten()
+            .map(|button| {
+                let data = button.callback_data.as_deref().unwrap();
+                let token = data
+                    .strip_prefix("act:")
+                    .unwrap_or_else(|| panic!("unexpected callback data: {data}"));
+                store
+                    .resolve_callback("magnet", token, false)
+                    .expect("magnet token resolves")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn digest_single_favorite_group() {
+        let (_dir, store) = make_store();
+        let items = vec![digest_item(
+            "favorite",
+            "Actress A",
+            "SSIS-999",
+            "2026-12-21",
+            "Title A",
+        )];
+        let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
+        assert_eq!(
+            text,
+            "<h3>DIGEST 1</h3>\n\n<p><i>2026-12-22 · 1 actresses</i></p>\n\n<p><b>01</b>  <b>Actress A</b><br><code>SSIS-999</code>  <i>2026-12-21</i>  Title A</p>\n\n<footer>HINT</footer>"
+        );
+        assert_eq!(kb.inline_keyboard.len(), 2);
+        let work_row = &kb.inline_keyboard[0];
+        assert_eq!(work_row.len(), 1);
+        assert_eq!(work_row[0].text, "MAG SSIS-999");
+        let data = work_row[0].callback_data.as_deref().unwrap();
+        let token = data.strip_prefix("act:").unwrap();
+        assert_eq!(
+            store.resolve_callback("magnet", token, false).as_deref(),
+            Some("SSIS-999")
+        );
+        let footer = &kb.inline_keyboard[1];
+        assert_eq!(footer.len(), 2);
+        assert_eq!(footer[0].text, "COLLECTION");
+        assert_eq!(footer[0].callback_data.as_deref(), Some("hub:collection"));
+        assert_eq!(footer[1].text, "MENU");
+        assert_eq!(footer[1].callback_data.as_deref(), Some("nav:page:menu"));
+        assert!(footer.iter().all(|button| button.url.is_none()));
+    }
+
+    #[test]
+    fn digest_mixed_favorite_and_series_groups() {
+        let (_dir, store) = make_store();
+        let items = vec![
+            digest_item("series", "Series X", "SER-002", "2026-12-20", "Series Work"),
+            digest_item("favorite", "Actress A", "FAV-001", "2026-12-21", "Fav Work"),
+            digest_item(
+                "favorite",
+                "Actress B",
+                "FAV-002",
+                "2026-12-19",
+                "Second Fav",
+            ),
+            digest_item(
+                "series",
+                "Series X",
+                "SER-001",
+                "2026-12-18",
+                "Older Series Work",
+            ),
+        ];
+        let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
+        assert_eq!(
+            text,
+            "<h3>DIGEST 4</h3>\n\n<p><i>2026-12-22 · 2 actresses · 1 series</i></p>\n\n<p><b>01</b>  <b>Actress A</b><br><code>FAV-001</code>  <i>2026-12-21</i>  Fav Work</p>\n\n<p><b>02</b>  <b>Actress B</b><br><code>FAV-002</code>  <i>2026-12-19</i>  Second Fav</p>\n\n<p><b>03</b>  <b>SERIES Series X</b><br><code>SER-002</code>  <i>2026-12-20</i>  Series Work<br><code>SER-001</code>  <i>2026-12-18</i>  Older Series Work</p>\n\n<footer>HINT</footer>"
+        );
+        assert_eq!(
+            work_button_labels(&kb),
+            vec!["MAG FAV-001", "MAG FAV-002", "MAG SER-002", "MAG SER-001"]
+        );
+        assert_eq!(
+            kb.inline_keyboard
+                .iter()
+                .map(|row| row.len())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 2]
+        );
+        assert_eq!(
+            magnet_ids(&store, &kb),
+            vec!["FAV-001", "FAV-002", "SER-002", "SER-001"]
+        );
+        let footer = kb.inline_keyboard.last().unwrap();
+        assert_eq!(footer[0].callback_data.as_deref(), Some("hub:collection"));
+        assert_eq!(footer[1].callback_data.as_deref(), Some("nav:page:menu"));
+    }
+
+    #[test]
+    fn digest_sorts_works_by_date_with_unknown_last_and_stable_ties() {
+        let (_dir, store) = make_store();
+        let items = vec![
+            digest_item("favorite", "Actress A", "W1", "2026-12-20", "T1"),
+            digest_item("favorite", "Actress A", "W2", "未知", "T2"),
+            digest_item("favorite", "Actress A", "W3", "2026-12-22", "T3"),
+            digest_item("favorite", "Actress A", "W4", "", "T4"),
+            digest_item("favorite", "Actress A", "W5", "2026-12-20", "T5"),
+            digest_item("favorite", "Actress A", "W6", "2026-12-21", "T6"),
+        ];
+        let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
+        let body = text.split("\n\n").nth(2).expect("group block");
+        assert_eq!(
+            body,
+            "<p><b>01</b>  <b>Actress A</b><br><code>W3</code>  <i>2026-12-22</i>  T3<br><code>W6</code>  <i>2026-12-21</i>  T6<br><code>W1</code>  <i>2026-12-20</i>  T1<br><code>W5</code>  <i>2026-12-20</i>  T5<br><code>W2</code>  T2<br><code>W4</code>  T4</p>"
+        );
+        assert!(!text.contains("未知"));
+        assert_eq!(
+            magnet_ids(&store, &kb),
+            vec!["W3", "W6", "W1", "W5", "W2", "W4"]
+        );
+    }
+
+    #[test]
+    fn digest_escapes_external_html_and_never_emits_magnets() {
+        let (_dir, store) = make_store();
+        let mut favorite = digest_item(
+            "favorite",
+            "A&B <i>\"Q\"</i>",
+            "ID<&>\"1",
+            "2026-12-21",
+            "T<&>\"2</b><b>x",
+        );
+        favorite.work.magnets.push(MagnetLink {
+            magnet: "magnet:?xt=urn:btih:ABCDEF&tr=udp://tracker.example:80".to_string(),
+            ..Default::default()
+        });
+        let items = vec![
+            favorite,
+            digest_item("series", "S<&>\"3", "SER<&>\"4", "2026-12-20", "ST<&>\"5"),
+        ];
+        let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
+        assert!(text.contains("<p><b>01</b>  <b>A&amp;B &lt;i&gt;\"Q\"&lt;/i&gt;</b><br>"));
+        assert!(text.contains("<code>ID&lt;&amp;&gt;\"1</code>"));
+        assert!(text.contains("<i>2026-12-21</i>  T&lt;&amp;&gt;\"2&lt;/b&gt;&lt;b&gt;x"));
+        assert!(text.contains("<p><b>02</b>  <b>SERIES S&lt;&amp;&gt;\"3</b><br>"));
+        assert!(text.contains(
+            "<code>SER&lt;&amp;&gt;\"4</code>  <i>2026-12-20</i>  ST&lt;&amp;&gt;\"5</p>"
+        ));
+        assert!(!text.contains("magnet:"));
+        assert!(!text.contains("<i>\"Q\"</i>"));
+        assert!(!text.contains("</b><b>x"));
+        // Rich card blocks only: no shelf tag, one code span per work id.
+        assert!(!text.contains("〔"));
+        assert!(text.starts_with("<h3>"));
+        assert!(text.ends_with("<footer>HINT</footer>"));
+        assert_eq!(text.matches("<code>").count(), 2);
+        assert_eq!(magnet_ids(&store, &kb), vec!["ID<&>\"1", "SER<&>\"4"]);
+    }
+
+    #[test]
+    fn digest_truncates_long_group_names_titles_and_ids() {
+        let (_dir, store) = make_store();
+        let long_actress = "N".repeat(40);
+        let long_series = "S".repeat(30);
+        let long_id = "I".repeat(30);
+        let long_title = "T".repeat(60);
+        let long_series_id = "J".repeat(30);
+        let items = vec![
+            digest_item(
+                "favorite",
+                &long_actress,
+                &long_id,
+                "2026-12-21",
+                &long_title,
+            ),
+            digest_item("series", &long_series, &long_series_id, "", ""),
+        ];
+        let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
+        let actress_label = format!("{}…", "N".repeat(29));
+        let series_label = format!("SERIES {}…", "S".repeat(23));
+        let id_label = format!("{}…", "I".repeat(23));
+        let title_label = format!("{}…", "T".repeat(47));
+        let series_id_label = format!("{}…", "J".repeat(23));
+        assert!(text.contains(&format!("<p><b>01</b>  <b>{actress_label}</b><br>")));
+        assert!(text.contains(&format!("<p><b>02</b>  <b>{series_label}</b><br>")));
+        assert!(text.contains(&format!(
+            "<code>{id_label}</code>  <i>2026-12-21</i>  {title_label}"
+        )));
+        assert!(text.contains(&format!("<br><code>{series_id_label}</code></p>")));
+        assert!(!text.contains(&long_actress));
+        assert!(!text.contains(&long_series));
+        assert!(!text.contains(&long_id));
+        assert!(!text.contains(&long_title));
+        assert!(text.chars().count() < 4096);
+        assert_eq!(magnet_ids(&store, &kb), vec![long_id, long_series_id]);
+    }
+
+    #[test]
+    fn digest_omits_missing_fields_and_uses_unknown_id() {
+        let (_dir, store) = make_store();
+        let items = vec![digest_item("favorite", "Actress A", "", "未知", "")];
+        let (text, kb) = format_digest(&items, "", &store, &tf);
+        assert_eq!(
+            text,
+            "<h3>DIGEST 1</h3>\n\n<p><i>1 actresses</i></p>\n\n<p><b>01</b>  <b>Actress A</b><br><code>?</code></p>\n\n<footer>HINT</footer>"
+        );
+        assert_eq!(kb.inline_keyboard.len(), 2);
+        let button = &kb.inline_keyboard[0][0];
+        assert_eq!(button.text, "MAG ");
+        let token = button
+            .callback_data
+            .as_deref()
+            .unwrap()
+            .strip_prefix("act:")
+            .unwrap();
+        assert_eq!(
+            store.resolve_callback("magnet", token, false).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn digest_series_only_meta_omits_actress_count() {
+        let (_dir, store) = make_store();
+        let items = vec![digest_item(
+            "series",
+            "Series X",
+            "SER-1",
+            "2026-12-20",
+            "Work",
+        )];
+        let (text, _kb) = format_digest(&items, "2026-12-22", &store, &tf);
+        assert!(text.contains("<p><i>2026-12-22 · 1 series</i></p>"));
+        assert!(!text.contains("actresses"));
+    }
+
+    #[test]
+    fn digest_renders_zh_locale_card() {
+        let (_dir, store) = make_store();
+        let i18n = crate::services::i18n::I18nService::new(crate::services::i18n::LANG_ZH);
+        let zh = |key: &str, args: &[&str]| i18n.tf(key, crate::services::i18n::LANG_ZH, args);
+        let items = vec![
+            digest_item("favorite", "三上悠亜", "SSIS-001", "2026-12-21", "作品一"),
+            digest_item("series", "系列A", "SER-001", "2026-12-20", "作品二"),
+        ];
+        let (text, kb) = format_digest(&items, "2026-12-22", &store, &zh);
+        assert_eq!(
+            text,
+            "<h3>今日新作 · 2 部</h3>\n\n<p><i>2026-12-22 · 1 位女优 · 1 个系列</i></p>\n\n<p><b>01</b>  <b>三上悠亜</b><br><code>SSIS-001</code>  <i>2026-12-21</i>  作品一</p>\n\n<p><b>02</b>  <b>系列 · 系列A</b><br><code>SER-001</code>  <i>2026-12-20</i>  作品二</p>\n\n<footer>点按下方「磁力 番号」查看链接。</footer>"
+        );
+        assert_eq!(
+            work_button_labels(&kb),
+            vec!["磁力 SSIS-001", "磁力 SER-001"]
+        );
+        let footer = kb.inline_keyboard.last().unwrap();
+        assert_eq!(footer[0].text, "收藏");
+        assert_eq!(footer[0].callback_data.as_deref(), Some("hub:collection"));
+        assert_eq!(footer[1].text, "主菜单");
+        assert_eq!(footer[1].callback_data.as_deref(), Some("nav:page:menu"));
+    }
+
+    #[test]
+    fn digest_empty_items_keeps_footer_and_hint() {
+        let (_dir, store) = make_store();
+        let (text, kb) = format_digest(&[], "2026-12-22", &store, &tf);
+        assert_eq!(
+            text,
+            "<h3>DIGEST 0</h3>\n\n<p><i>2026-12-22</i></p>\n\n<footer>HINT</footer>"
+        );
+        assert_eq!(kb.inline_keyboard.len(), 1);
+        assert_eq!(kb.inline_keyboard[0].len(), 2);
+    }
+
+    #[test]
+    fn digest_escapes_meta_date_label_and_stays_under_limit() {
+        let (_dir, store) = make_store();
+        let items = vec![digest_item(
+            "favorite",
+            "Actress A",
+            "W1",
+            "2026-12-21",
+            "T1",
+        )];
+        let (text, _kb) = format_digest(&items, "<b>2026-12-22</b>", &store, &tf);
+        assert!(
+            text.contains("<p><i><b>2026-12-22</b> · 1 actresses</i></p>"),
+            "{text}"
+        );
+        assert!(text.chars().count() < 4096);
     }
 }

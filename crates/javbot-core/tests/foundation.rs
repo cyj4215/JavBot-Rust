@@ -3,6 +3,7 @@ use javbot_core::cache::TtlCache;
 use javbot_core::callback::CallbackStore;
 use javbot_core::config::BotConfig;
 use javbot_core::db::FavoritesManager;
+use javbot_core::db::favorites::PushSettings;
 use javbot_core::models::MagnetLink;
 use javbot_core::util::av_code::{MagnetFilters, extract_av_code};
 use javbot_core::util::nav::{decode_nav, encode_nav};
@@ -233,7 +234,10 @@ fn i18n_translates_and_falls_back() {
     use javbot_core::services::i18n::{I18nService, detect_language};
     let i18n = I18nService::new("zh_CN");
     assert!(i18n.t("bot_welcome", "en_US").contains("Welcome"));
-    assert!(i18n.t("bot_welcome", "ja_JP").contains("JavBot"));
+    assert!(i18n.t("bot_welcome", "ja_JP").contains("おかえりなさい"));
+    assert!(i18n.t("bot_welcome", "ja_JP").contains("<br>"));
+    assert!(!i18n.t("bot_welcome", "ja_JP").contains("JavBot"));
+    assert!(!i18n.t("bot_welcome", "ja_JP").contains("<b>"));
     assert!(i18n.t("bot_welcome", "zh_CN").contains("欢迎"));
     assert!(i18n.t("bot_welcome", "fr_FR").contains("欢迎"));
     assert_eq!(i18n.t("__missing_key__", "en_US"), "__missing_key__");
@@ -243,4 +247,65 @@ fn i18n_translates_and_falls_back() {
     assert_eq!(detect_language(Some("ja-JP"), "zh_CN"), "ja_JP");
     assert_eq!(detect_language(Some("en_GB"), "zh_CN"), "en_US");
     assert_eq!(detect_language(Some("ko-KR"), "zh_CN"), "zh_CN");
+}
+
+#[tokio::test]
+async fn series_subscriptions_are_scoped_listed_and_removable_per_user() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("javbot.db");
+    let mgr = FavoritesManager::create(path).await.unwrap();
+    mgr.sync_user(1, None, None, None).await;
+    mgr.sync_user(2, None, None, None).await;
+    assert!(mgr.subscribe_series(1, "S2", "Series Two").await);
+    assert!(mgr.subscribe_series(1, "S1", "Series One").await);
+    assert!(mgr.subscribe_series(2, "S1", "Series One").await);
+
+    let user1 = mgr.get_series_subscriptions(1).await;
+    assert_eq!(user1.len(), 2);
+    assert_eq!(user1[0].series_id, "S1");
+    assert_eq!(user1[1].series_id, "S2");
+    assert_eq!(mgr.get_series_subscriptions(2).await.len(), 1);
+
+    assert!(mgr.unsubscribe_series(1, "S1").await);
+    let user1 = mgr.get_series_subscriptions(1).await;
+    assert_eq!(user1.len(), 1);
+    assert_eq!(user1[0].series_id, "S2");
+    assert!(mgr.is_series_subscribed(2, "S1").await);
+}
+
+#[test]
+fn series_push_mode_respects_settings() {
+    let digest = PushSettings {
+        push_enabled: true,
+        push_mode: "digest".to_string(),
+        last_check: None,
+    };
+    assert_eq!(
+        javbot_core::handlers::push::series_push_mode(&digest).as_deref(),
+        Some("digest")
+    );
+    let instant = PushSettings {
+        push_enabled: true,
+        push_mode: String::new(),
+        last_check: None,
+    };
+    assert_eq!(
+        javbot_core::handlers::push::series_push_mode(&instant).as_deref(),
+        Some("instant")
+    );
+    let off = PushSettings {
+        push_enabled: false,
+        push_mode: "instant".to_string(),
+        last_check: None,
+    };
+    assert_eq!(javbot_core::handlers::push::series_push_mode(&off), None);
+    let mode_off = PushSettings {
+        push_enabled: true,
+        push_mode: "off".to_string(),
+        last_check: None,
+    };
+    assert_eq!(
+        javbot_core::handlers::push::series_push_mode(&mode_off),
+        None
+    );
 }

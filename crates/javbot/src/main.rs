@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use javbot_core::app::{APP_VERSION, init_logging, run_bot};
 use javbot_core::config::BotConfig;
+use javbot_core::migration::{migrate_mysql_to_sqlite, migrate_sqlite_to_mysql};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -24,6 +25,22 @@ enum Command {
     CheckConfig {
         #[arg(long)]
         json: bool,
+    },
+    /// Copy a JavBot MySQL 8 database into a new SQLite file
+    MigrateMysqlToSqlite {
+        /// New SQLite database file
+        destination: PathBuf,
+        /// Command that runs the MySQL client (pass after --)
+        #[arg(last = true, required = true)]
+        mysql_command: Vec<String>,
+    },
+    /// Copy legacy SQLite favorites data into MySQL
+    MigrateSqliteToMysql {
+        /// Existing SQLite database file
+        source: PathBuf,
+        /// Command that runs the MySQL client (pass after --)
+        #[arg(last = true, required = true)]
+        mysql_command: Vec<String>,
     },
     /// Print version
     Version,
@@ -85,6 +102,38 @@ async fn main() -> Result<()> {
                 } else {
                     eprintln!("config error: {err}");
                 }
+                std::process::exit(1);
+            }
+        },
+        Command::MigrateMysqlToSqlite {
+            destination,
+            mysql_command,
+        } => match migrate_mysql_to_sqlite(&destination, &mysql_command) {
+            Ok(counts) => {
+                for (table, count) in counts {
+                    println!("{table}: {count}");
+                }
+                println!("SQLite migration verified: {}", destination.display());
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("migration failed: {err}");
+                std::process::exit(1);
+            }
+        },
+        Command::MigrateSqliteToMysql {
+            source,
+            mysql_command,
+        } => match migrate_sqlite_to_mysql(&source, &mysql_command) {
+            Ok(counts) => {
+                for (table, count) in counts {
+                    println!("{table}: {count}");
+                }
+                println!("MySQL migration verified: {}", source.display());
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("migration failed: {err}");
                 std::process::exit(1);
             }
         },

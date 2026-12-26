@@ -7,6 +7,7 @@ pub mod push;
 pub mod rank;
 pub mod report;
 pub mod search;
+pub mod series;
 pub mod settings;
 pub mod stats;
 pub mod works;

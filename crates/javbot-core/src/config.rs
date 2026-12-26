@@ -40,6 +40,50 @@ pub struct BotConfig {
     pub rank_avatar_limit: i64,
 }
 
+#[cfg(test)]
+impl BotConfig {
+    /// Minimal config for unit tests (Chinese default locale, no admin).
+    pub fn test_default(sqlite_path: String) -> Self {
+        Self {
+            token: "test-token".to_string(),
+            proxy_addr: String::new(),
+            sqlite_path,
+            latest_limit: 5,
+            top_limit: 5,
+            send_latest_covers: true,
+            latest_cover_limit: 3,
+            magnet_limit: 5,
+            magnet_timeout: 20,
+            magnet_cache_ttl: 300,
+            magnet_source_timeout: 8,
+            magnet_total_timeout: 18,
+            magnet_stale_ttl: 86400,
+            profile_cache_ttl: 1800,
+            uncensored: false,
+            allowed_user_ids: HashSet::new(),
+            push_check_interval: 3600,
+            push_enabled_global: false,
+            push_batch_delay: 5,
+            push_digest_enabled: true,
+            push_digest_interval: 86400,
+            push_magnet_check_interval: 14400,
+            push_magnet_watch_ttl: 604800,
+            push_quiet_enabled: true,
+            push_quiet_start: 23,
+            push_quiet_end: 8,
+            display_tz: "Asia/Tokyo".to_string(),
+            admin_user_id: None,
+            log_level: "INFO".to_string(),
+            i18n_default_language: "zh_CN".to_string(),
+            rank_limit_default: 20,
+            rank_page_default: 1,
+            rank_cache_ttl: 900,
+            rank_feature_avatars: false,
+            rank_avatar_limit: 3,
+        }
+    }
+}
+
 impl fmt::Debug for BotConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BotConfig")
@@ -155,7 +199,7 @@ impl BotConfig {
             rank_limit_default: env_int("RANK_LIMIT_DEFAULT", "20")?,
             rank_page_default: env_int("RANK_PAGE_DEFAULT", "1")?,
             rank_cache_ttl: env_int("RANK_CACHE_TTL", "900")?,
-            rank_feature_avatars: env_bool("RANK_FEATURE_AVATARS", "0"),
+            rank_feature_avatars: env_bool("RANK_FEATURE_AVATARS", "1"),
             rank_avatar_limit: env_int("RANK_AVATAR_LIMIT", "3")?,
         })
     }

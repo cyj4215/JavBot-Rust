@@ -2,7 +2,8 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::LazyLock;
+use std::future::Future;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Default)]
@@ -29,6 +30,86 @@ impl InteractionTrace {
         self.started
             .map(|s| s.elapsed().as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_TRACE: Arc<Mutex<InteractionTrace>>;
+}
+
+struct StageGuard {
+    name: &'static str,
+    started: Instant,
+}
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        let seconds = self.started.elapsed().as_secs_f64();
+        let _ = CURRENT_TRACE.try_with(|trace| {
+            trace.lock().add(self.name, seconds);
+        });
+    }
+}
+
+/// Run an update inside a fresh interaction trace and publish its summary when done.
+pub async fn trace_update<F, Fut, T>(action: &str, user_id: Option<i64>, f: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = T>,
+{
+    let trace = Arc::new(Mutex::new(InteractionTrace::new(action, user_id)));
+    let recorded = trace.clone();
+    let result = CURRENT_TRACE.scope(trace, f()).await;
+    let finished = recorded.lock().clone();
+    record(finished);
+    result
+}
+
+/// Time one named stage within the current interaction trace (no-op outside a trace).
+pub async fn stage<F, T>(name: &'static str, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    let _guard = StageGuard {
+        name,
+        started: Instant::now(),
+    };
+    future.await
+}
+
+/// Low-cardinality action name for a callback query.
+pub fn describe_callback(data: Option<&str>) -> String {
+    let prefix = data.unwrap_or("").trim().split(':').next().unwrap_or("");
+    let valid = !prefix.is_empty()
+        && prefix.is_ascii()
+        && (prefix.as_bytes()[0].is_ascii_alphabetic() || prefix.as_bytes()[0] == b'_')
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if valid {
+        format!("cb:{prefix}")
+    } else {
+        "cb".to_string()
+    }
+}
+
+/// Low-cardinality action name for a message update (command name or text).
+pub fn describe_message(text: Option<&str>) -> String {
+    let stripped = text.unwrap_or("").trim();
+    if !stripped.starts_with('/') {
+        return "text".to_string();
+    }
+    let head = stripped
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("");
+    if head.starts_with('/') {
+        format!("cmd:{head}")
+    } else {
+        "text".to_string()
     }
 }
 
@@ -87,10 +168,16 @@ pub fn record(trace: InteractionTrace) {
         }
         recent.push_back(rec);
     }
+    let detail = trace
+        .stages
+        .iter()
+        .map(|(name, seconds)| format!("{name}={:.0}ms", seconds * 1000.0))
+        .collect::<Vec<_>>()
+        .join(" ");
     if total >= slow_ms() {
-        tracing::warn!(action = %trace.action, user = ?trace.user_id, total_ms = format!("{:.0}", total), "slow interaction");
+        tracing::warn!(action = %trace.action, user = ?trace.user_id, total_ms = format!("{:.0}", total), stages = %detail, "slow interaction");
     } else {
-        tracing::debug!(action = %trace.action, user = ?trace.user_id, total_ms = format!("{:.0}", total), "interaction");
+        tracing::debug!(action = %trace.action, user = ?trace.user_id, total_ms = format!("{:.0}", total), stages = %detail, "interaction");
     }
 }
 
@@ -163,4 +250,40 @@ pub fn snapshot() -> PerfSnapshot {
 
 pub fn _now_ts() -> i64 {
     Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_actions_are_low_cardinality() {
+        assert_eq!(describe_callback(Some("act:foo")), "cb:act");
+        assert_eq!(describe_callback(Some("nav:page:menu")), "cb:nav");
+        assert_eq!(describe_callback(Some("bad-prefix:x")), "cb");
+        assert_eq!(describe_callback(Some("中文:data")), "cb");
+        assert_eq!(describe_callback(None), "cb");
+        assert_eq!(describe_message(Some("/start@mybot hi")), "cmd:/start");
+        assert_eq!(describe_message(Some("/s 三上悠亚")), "cmd:/s");
+        assert_eq!(describe_message(Some("hello")), "text");
+        assert_eq!(describe_message(None), "text");
+    }
+
+    #[tokio::test]
+    async fn trace_update_records_total_and_stage_timings() {
+        let before = snapshot().samples;
+        let value = trace_update("cmd:/test", Some(42), || async {
+            stage("data", async {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                "ok"
+            })
+            .await
+        })
+        .await;
+        assert_eq!(value, "ok");
+        let snap = snapshot();
+        assert!(snap.samples > before);
+        assert!(snap.by_action.contains_key("cmd:/test"));
+        assert!(snap.stages_ms.contains_key("data"));
+    }
 }

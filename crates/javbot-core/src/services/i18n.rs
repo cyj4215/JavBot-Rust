@@ -146,3 +146,89 @@ fn format_placeholders(template: &str, args: &[&str]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_languages_have_the_same_keys() {
+        let zh = LOCALES.get(LANG_ZH).expect("zh_CN locale");
+        for lang in [LANG_EN, LANG_JA] {
+            let other = LOCALES.get(lang).expect("locale");
+            let mut missing: Vec<&String> =
+                zh.keys().filter(|key| !other.contains_key(*key)).collect();
+            let mut extra: Vec<&String> =
+                other.keys().filter(|key| !zh.contains_key(*key)).collect();
+            missing.sort();
+            extra.sort();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{lang}: missing={missing:?} extra={extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shelf_system_keys_exist_in_every_language() {
+        let required = [
+            "tag_main",
+            "tag_search",
+            "tag_profile",
+            "tag_works",
+            "tag_work",
+            "tag_magnets",
+            "tag_favorites",
+            "tag_favlatest",
+            "tag_history",
+            "tag_rank",
+            "tag_rookie",
+            "tag_help",
+            "tag_settings",
+            "tag_stats",
+            "tag_series",
+            "tag_push",
+            "tag_digest",
+            "tag_report",
+            "push_digest_hint",
+            "report_subtitle",
+            "menu_favlatest",
+            "menu_series",
+            "menu_stats",
+            "menu_export",
+            "settings_push_hint",
+            "stats_subtitle",
+            "series_count",
+            "magnet_tag_subs",
+            "bot_short_description",
+            "bot_description",
+        ];
+        for lang in SUPPORTED_LANGUAGES {
+            let locale = LOCALES.get(lang).expect("locale");
+            for key in required {
+                let value = locale
+                    .get(key)
+                    .unwrap_or_else(|| panic!("{lang} missing {key}"));
+                assert!(!value.trim().is_empty(), "{lang} has empty {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn cache_notes_are_plain_text_without_markup() {
+        // `handlers::rank` / `handlers::magnet` wrap these notes in `<i>…</i>`
+        // themselves, so the locale values must stay plain text (no nested tags).
+        for key in ["rank_cached", "magnet_cached_note", "magnet_stale_note"] {
+            for lang in SUPPORTED_LANGUAGES {
+                let value = LOCALES
+                    .get(lang)
+                    .and_then(|locale| locale.get(key))
+                    .unwrap_or_else(|| panic!("{lang} missing {key}"));
+                assert!(
+                    !value.contains('<') && !value.contains('>'),
+                    "{lang} {key} must be plain text: {value}"
+                );
+            }
+        }
+    }
+}

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use scraper::{ElementRef, Html};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -51,6 +52,20 @@ static WORK_COUNT_PATTERNS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
         Regex::new(r"共\s*([0-9,]+)\s*个").unwrap(),
     ]
 });
+static SERIES_SPAN_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d[\d,]*)").unwrap());
+static SERIES_TITLE_COUNT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"含\s*([0-9][0-9,]*)").unwrap());
+
+/// One selectable series in the public JavDb series directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SeriesOption {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub works_count: i64,
+}
 
 fn is_cloudflare_challenge(html: &str) -> bool {
     let lowered = html.to_lowercase();
@@ -67,6 +82,27 @@ fn normalize_code(code: &str) -> String {
     code.trim().to_uppercase().replace(['-', '_'], "")
 }
 
+fn needs_curl_fallback(status: u16, text: &str) -> bool {
+    !(200..300).contains(&status) || is_cloudflare_challenge(text)
+}
+
+async fn fetch_with_curl(http: &HttpClient, url: &str) -> Option<String> {
+    match http.curl_get(url, CURL_TIMEOUT_SECS, CURL_HEADERS).await {
+        Some(html) if !is_cloudflare_challenge(&html) => {
+            source_ok("javdb");
+            Some(html)
+        }
+        Some(html) => {
+            source_fail("javdb", "cloudflare challenge");
+            Some(html)
+        }
+        None => {
+            source_fail("javdb", "fetch failed");
+            None
+        }
+    }
+}
+
 async fn fetch_url(http: &HttpClient, url: &str) -> Option<String> {
     match http
         .get_raw(
@@ -76,21 +112,120 @@ async fn fetch_url(http: &HttpClient, url: &str) -> Option<String> {
         )
         .await
     {
-        Ok(resp) => {
+        Ok(resp) if !needs_curl_fallback(resp.status, &resp.text) => {
             source_ok("javdb");
             Some(resp.text)
         }
+        Ok(resp) => {
+            tracing::warn!(
+                "javdb HTTP primary status {} or challenge, falling back to curl",
+                resp.status
+            );
+            fetch_with_curl(http, url).await
+        }
         Err(e) => {
             tracing::warn!("javdb HTTP primary failed: {e}, falling back to curl");
-            let result = http.curl_get(url, CURL_TIMEOUT_SECS, CURL_HEADERS).await;
-            if result.is_none() {
-                source_fail("javdb", "fetch failed");
-            } else {
-                source_ok("javdb");
-            }
-            result
+            fetch_with_curl(http, url).await
         }
     }
+}
+
+fn is_valid_series_id(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 32
+        && segment.chars().all(|ch| ch.is_ascii_alphanumeric())
+        && !matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "uncensored" | "western"
+        )
+}
+
+fn series_id_from_href(href: &str) -> Option<String> {
+    let path = href.split(['?', '#']).next().unwrap_or("").trim();
+    let rest = if let Some(pos) = path.find("/series/") {
+        &path[pos + "/series/".len()..]
+    } else {
+        path.strip_prefix("series/")?
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let segment = rest.trim();
+    if !is_valid_series_id(segment) {
+        return None;
+    }
+    Some(segment.to_string())
+}
+
+fn parse_series_count(raw: &str) -> Option<i64> {
+    let digits: String = raw.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i64>().ok()
+}
+
+fn parse_series_option(anchor: &ElementRef<'_>) -> Option<SeriesOption> {
+    let id = series_id_from_href(anchor.attr("href").unwrap_or(""))?;
+    let name = anchor
+        .select(&selector("strong"))
+        .next()
+        .map(|strong| text_no_sep(&strong).trim().to_string())
+        .filter(|name| !name.is_empty())?;
+    let title_attr = anchor.attr("title").unwrap_or("").trim();
+    let span_text = anchor
+        .select(&selector("span"))
+        .next()
+        .map(|span| text_no_sep(&span))
+        .unwrap_or_default();
+    let works_count = SERIES_SPAN_COUNT_RE
+        .captures(&span_text)
+        .and_then(|caps| parse_series_count(&caps[1]))
+        .or_else(|| {
+            SERIES_TITLE_COUNT_RE
+                .captures(title_attr)
+                .and_then(|caps| parse_series_count(&caps[1]))
+        })?;
+    Some(SeriesOption {
+        id,
+        name,
+        works_count,
+    })
+}
+
+/// Parse JavDb's public series directory (`/series?page=N`).
+///
+/// The live directory renders one `<a class="box" href="/series/{id}">` per
+/// series with `<strong>NAME</strong><span>(N)</span>`. Category tabs point at
+/// `/series/uncensored` and `/series/western`; malformed entries (missing name,
+/// count, or valid series id) are ignored.
+pub fn parse_series_directory(html: &str) -> Vec<SeriesOption> {
+    let doc = Html::parse_document(html);
+    if let Some(title) = doc.select(&selector("title")).next() {
+        let lowered = text_no_sep(&title).to_lowercase();
+        if lowered.contains("cloudflare") || lowered.contains("challenge") {
+            tracing::warn!("JavDb returned Cloudflare challenge page");
+            return Vec::new();
+        }
+    }
+    let box_sel = selector("a.box");
+    let anchors: Vec<ElementRef<'_>> = match doc.select(&selector("#series")).next() {
+        Some(container) => container.select(&box_sel).collect(),
+        None => doc.select(&box_sel).collect(),
+    };
+    anchors
+        .into_iter()
+        .filter_map(|anchor| parse_series_option(&anchor))
+        .collect()
+}
+
+fn series_movie_ids(html: &str, max_ids: usize) -> Vec<String> {
+    parse_movie_list(html, max_ids)
+        .into_iter()
+        .map(|work| work.id)
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 pub fn parse_actor_search(html: &str) -> Vec<ActorSearchResult> {
@@ -443,6 +578,84 @@ impl JavDbScraper {
         actors.into_iter().take(limit).collect()
     }
 
+    async fn fetch_series_directory_page(&self, page: i64) -> Option<Vec<SeriesOption>> {
+        let page = page.max(1);
+        let cache_key = ("javdb_series_dir", page);
+        if let Some(cached) = self.cache.get_as::<_, Vec<SeriesOption>>(&cache_key) {
+            return Some(cached);
+        }
+        let url = format!("{JAVDB_BASE_URL}/series?page={page}");
+        let html = self.rate_limited_fetch(&url).await?;
+        if html.trim().is_empty() {
+            return None;
+        }
+        let options = parse_series_directory(&html);
+        if options.is_empty() {
+            // A real directory page always carries the `#series` section, even
+            // when it has no valid entries; a blocked or changed page does not.
+            let has_container = Html::parse_document(&html)
+                .select(&selector("#series"))
+                .next()
+                .is_some();
+            return if has_container {
+                Some(Vec::new())
+            } else {
+                None
+            };
+        }
+        if let Ok(value) = serde_json::to_value(&options) {
+            self.cache.set(&cache_key, value, None, true);
+        }
+        Some(options)
+    }
+
+    /// Fetch the public JavDb series directory page (`/series?page={page}`).
+    ///
+    /// `page` is clamped to at least 1 and the parsed page is truncated to
+    /// `limit`. Returns an empty list on failure.
+    pub async fn get_series_directory(&self, page: i64, limit: usize) -> Vec<SeriesOption> {
+        self.get_series_directory_checked(page, limit)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Like [`Self::get_series_directory`], but distinguishes a failed fetch
+    /// (`None`) from a directory page with no valid entries (`Some(vec![])`).
+    pub async fn get_series_directory_checked(
+        &self,
+        page: i64,
+        limit: usize,
+    ) -> Option<Vec<SeriesOption>> {
+        let options = self.fetch_series_directory_page(page).await?;
+        Some(options.into_iter().take(limit).collect())
+    }
+
+    /// Latest work ids for a JavDb series, in JavDb's default release order.
+    pub async fn get_series_latest_ids(&self, series_id: &str, max_ids: usize) -> Vec<String> {
+        let id = series_id.trim();
+        if max_ids == 0 || !is_valid_series_id(id) {
+            return Vec::new();
+        }
+        let cache_key = ("javdb_series_latest", id, max_ids);
+        if let Some(cached) = self.cache.get_as::<_, Vec<String>>(&cache_key) {
+            return cached;
+        }
+        let url = format!("{JAVDB_BASE_URL}/series/{id}");
+        let Some(html) = self.rate_limited_fetch(&url).await else {
+            return Vec::new();
+        };
+        if html.trim().is_empty() {
+            return Vec::new();
+        }
+        let ids = series_movie_ids(&html, max_ids);
+        if !ids.is_empty()
+            && let Ok(value) = serde_json::to_value(&ids)
+        {
+            self.cache.set(&cache_key, value, None, true);
+        }
+        ids
+    }
+
     async fn find_magnet_detail_url(&self, code: &str) -> Option<String> {
         let cache_key = ("javdb_code_url", code.to_string());
         if let Some(cached) = self.cache.get(&cache_key) {
@@ -585,5 +798,135 @@ mod tests {
         assert_eq!(works[0].id, "SSIS-123");
         assert_eq!(works[0].title, "Title");
         assert_eq!(works[0].url, "https://javdb.com/v/abc");
+    }
+
+    #[test]
+    fn needs_curl_fallback_for_errors_and_challenges() {
+        assert!(!needs_curl_fallback(200, "<html>ok</html>"));
+        assert!(needs_curl_fallback(403, "forbidden"));
+        assert!(needs_curl_fallback(200, "<title>Just a moment...</title>"));
+        assert!(needs_curl_fallback(503, "cf-browser-verification"));
+    }
+
+    const SERIES_DIRECTORY_FIXTURE: &str = r#"<html><head><title> 有碼系列 | JavDB 成人影片數據庫 </title></head><body>
+      <h3 class="title main-title">系列</h3>
+      <div class="tabs is-boxed"><ul>
+        <li class="is-active"><a href="/series"><span>有碼</span></a></li>
+        <li><a href="/series/uncensored"><span>無碼</span></a></li>
+        <li><a href="/series/western"><span>歐美</span></a></li>
+      </ul></div>
+      <div id="series" class="section-container">
+        <a class="box" title="【初撮り】ネットでAV応募→AV体験撮影, 含 1172 部影片" href="/series/rY2v">
+          <strong>【初撮り】ネットでAV応募→AV体験撮影</strong><span>(1172)</span>
+        </a>
+        <a class="box" title="S1 &amp; GIRLS, 含 1,234 部影片" href="/series/9xwV?page=2">
+          <strong>S1 &amp; GIRLS</strong><span>(1,234)</span>
+        </a>
+        <a class="box" title="Fallback Count, 含 42 部影片" href="/series/qrD">
+          <strong>Fallback Count</strong>
+        </a>
+        <a class="box" href="/series/uncensored"><strong>無碼系列</strong><span>(99)</span></a>
+        <a class="box" href="/series/western"><strong>Western</strong><span>(88)</span></a>
+        <a class="box" href="/series/noname"><span>(5)</span></a>
+        <a class="box" title="No Count, 含 部影片" href="/series/nocount"><strong>No Count</strong></a>
+        <a class="box" title="Bad Count, 含 部影片" href="/series/badcount"><strong>Bad Count</strong><span>(n/a)</span></a>
+        <a class="box" href="/series/bad id"><strong>Bad Id</strong><span>(3)</span></a>
+        <a class="box" href="/series/a/b"><strong>Nested</strong><span>(3)</span></a>
+        <a class="box" href="/series/"><strong>Empty Id</strong><span>(3)</span></a>
+        <a class="box" title="Title Only, 含 42 部影片" href="/series/titleonly"></a>
+      </div>
+    </body></html>"#;
+
+    #[test]
+    fn parse_series_directory_reads_name_count_and_skips_malformed() {
+        let options = parse_series_directory(SERIES_DIRECTORY_FIXTURE);
+        assert_eq!(
+            options,
+            vec![
+                SeriesOption {
+                    id: "rY2v".to_string(),
+                    name: "【初撮り】ネットでAV応募→AV体験撮影".to_string(),
+                    works_count: 1172,
+                },
+                SeriesOption {
+                    id: "9xwV".to_string(),
+                    name: "S1 & GIRLS".to_string(),
+                    works_count: 1234,
+                },
+                SeriesOption {
+                    id: "qrD".to_string(),
+                    name: "Fallback Count".to_string(),
+                    works_count: 42,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_series_directory_handles_empty_and_challenge_pages() {
+        assert!(parse_series_directory("").is_empty());
+        assert!(
+            parse_series_directory(
+                "<html><head><title>Just a moment...</title></head><body>cf-browser-verification</body></html>"
+            )
+            .is_empty()
+        );
+        assert!(
+            parse_series_directory(
+                r#"<div id="series" class="section-container"><a class="box" href="/series/uncensored"><strong>無碼</strong><span>(9)</span></a></div>"#
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn series_id_href_filtering() {
+        assert_eq!(
+            series_id_from_href("/series/rY2v"),
+            Some("rY2v".to_string())
+        );
+        assert_eq!(
+            series_id_from_href("https://javdb.com/series/P2D2?page=2"),
+            Some("P2D2".to_string())
+        );
+        assert_eq!(
+            series_id_from_href("/series/wkan#top"),
+            Some("wkan".to_string())
+        );
+        assert_eq!(series_id_from_href("/series/uncensored"), None);
+        assert_eq!(series_id_from_href("/series/western?page=2"), None);
+        assert_eq!(series_id_from_href("/series/"), None);
+        assert_eq!(series_id_from_href("/series?page=2"), None);
+        assert_eq!(series_id_from_href("/series/a/b"), None);
+        assert_eq!(series_id_from_href("/series/bad-id"), None);
+        assert!(is_valid_series_id("wkan"));
+        assert!(is_valid_series_id("89W"));
+        assert!(!is_valid_series_id("uncensored"));
+        assert!(!is_valid_series_id(""));
+    }
+
+    #[test]
+    fn series_latest_ids_reuse_movie_list_parser() {
+        let html = r#"<html><head><title>系列 | JavDB</title></head><body>
+          <div class="movie-list h cols-4 vcols-8">
+            <div class="item"><a href="/v/V4k5yQ" class="box" title="First">
+              <div class="video-title"><strong>SIRO-5795</strong> First</div>
+              <div class="meta">2026-12-22</div>
+            </a></div>
+            <div class="item"><a href="/v/WwAYZB" class="box" title="Second">
+              <div class="video-title"><strong>SIRO-5786</strong> Second</div>
+              <div class="meta">2026-12-20</div>
+            </a></div>
+            <div class="item"><a href="/v/bad" class="box">
+              <div class="video-title">no code</div>
+            </a></div>
+          </div>
+        </body></html>"#;
+        assert_eq!(
+            series_movie_ids(html, 10),
+            vec!["SIRO-5795".to_string(), "SIRO-5786".to_string()]
+        );
+        assert_eq!(series_movie_ids(html, 1), vec!["SIRO-5795".to_string()]);
+        assert!(series_movie_ids("", 10).is_empty());
     }
 }

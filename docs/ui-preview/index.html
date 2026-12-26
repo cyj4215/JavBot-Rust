@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="JavBot Telegram 原生界面的第三轮改版预览（对应 2026-12-22 的「录像店货架」版本）：主菜单收敛为 4 个模块入口，22 个界面展示入口、收藏新作、系列订阅、磁力引导、资料社媒、榜单反馈与每日汇总 / 3 日收藏报告优化的落地。v3「Telegram 原生卡片」以 docs/ui-redesign-v3.md 与 examples/ui_preview.rs 输出为准，本页未按 v3 重画。">
+  <title>JavBot · 界面预览 · 反馈落地与报告优化</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23181512'/%3E%3Ctext x='32' y='46' font-family='Georgia,serif' font-size='42' font-weight='700' text-anchor='middle' fill='%23E1FF3E'%3EJ%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#showcase">跳到交互预览</a>
+
+  <header class="site-header">
+    <a class="brand" href="#top" aria-label="JavBot 界面预览首页">JavBot</a>
+    <span class="brand-tag">〔 界面预览 〕</span>
+    <nav class="site-nav" aria-label="页面导航">
+      <a href="#showcase">交互预览</a>
+      <a href="#changes">改动</a>
+      <a href="#reports">报告</a>
+      <a href="#impeccable">流程</a>
+      <a href="#map">功能地图</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="hero-title">
+      <div>
+        <h1 id="hero-title">把六条反馈和两份报告，<br>摆回同一排<mark>看得懂</mark>的货架。</h1>
+      </div>
+      <div class="hero__aside">
+        <p class="hero__notice" style="margin:0 0 16px;padding:10px 12px;border:1px solid var(--hair);font-size:.86rem;line-height:1.6;color:var(--ink-soft);"><strong>说明：</strong>本静态预览对应 2026-12-22 的「录像店货架」版本，尚未按 v3 重画；当前 v3「Telegram 原生卡片」界面以 <a href="../ui-redesign-v3.md">docs/ui-redesign-v3.md</a> 与 <code>cargo run -p javbot-core --example ui_preview</code> 的输出为准。</p>
+        <p class="hero__lede">第二轮反馈与这轮的两份周期消息都落进同一套「录像店货架」：主菜单收成「搜索女优 / 发现 / 收藏 / 设置」四块，收藏新作留了回头路，系列订阅先给选项再由用户订阅，磁力退回作品卡片，资料与社媒直接摊在正文里，榜单带上头像卡与新人元数据；每日汇总与 3 日收藏报告现在也按同一排货架重排，先给摘要与 01 分组，再把磁力交给按钮。旧命令与旧按钮继续可用。</p>
+        <p class="hero__facts">
+          <span>Telegram 原生界面</span>
+          <span>4 个模块入口</span>
+          <span>22 个界面</span>
+          <span class="hero__facts-break" aria-hidden="true"></span>
+          <span>3 种语言</span>
+          <span>旧回调兼容</span>
+        </p>
+      </div>
+    </section>
+
+    <section class="showcase" id="showcase" aria-labelledby="showcase-title">
+      <div class="section-head">
+        <h2 id="showcase-title">22 个界面，按下按钮走一遍。</h2>
+        <p>左侧选择界面，或直接在手机里点按钮。示例内容均为合成演示数据，封面是占位图，不是真实 Telegram 客户端截图。</p>
+      </div>
+
+      <noscript><p class="noscript-note">交互预览需要开启 JavaScript；下方“改动”“报告”与“流程”文字说明仍可阅读。</p></noscript>
+
+      <div class="workbench">
+        <aside class="screen-nav" id="screen-nav" aria-label="界面列表"></aside>
+
+        <div class="stage">
+          <div class="stage__bar">
+            <button class="stage__control" id="prev-screen" type="button">上一个界面</button>
+            <span id="stage-current" aria-live="polite">主菜单</span>
+            <button class="stage__control" id="next-screen" type="button">下一个界面</button>
+          </div>
+
+          <div class="phone-frame">
+            <div class="phone-screen">
+              <div class="tg-header">
+                <div class="tg-avatar" aria-hidden="true">J</div>
+                <div class="tg-title">
+                  <strong>JavBot</strong>
+                  <span>bot</span>
+                </div>
+                <span class="tg-header__menu" aria-hidden="true">
+                  <svg width="18" height="4" viewBox="0 0 18 4" fill="currentColor" aria-hidden="true">
+                    <circle cx="2" cy="2" r="1.6"></circle>
+                    <circle cx="9" cy="2" r="1.6"></circle>
+                    <circle cx="16" cy="2" r="1.6"></circle>
+                  </svg>
+                </span>
+              </div>
+              <div class="tg-chat" id="chat" aria-label="Telegram 聊天预览"></div>
+            </div>
+            <div class="toast" id="toast" role="status" aria-live="polite"></div>
+          </div>
+          <p class="stage__foot">合成演示数据 · 非真实 Telegram 客户端截图</p>
+        </div>
+
+        <aside class="screen-note" aria-live="polite">
+          <code class="shelf-tag" id="note-tag"></code>
+          <h3 id="note-title"></h3>
+          <p id="note-desc"></p>
+          <ul class="note-list" id="note-points"></ul>
+        </aside>
+      </div>
+    </section>
+
+    <section class="split" id="changes" aria-labelledby="changes-title">
+      <div class="split__head">
+        <h2 id="changes-title">六条反馈，改变了什么。</h2>
+        <p>这一节是上一轮反馈的落地：不是补几个按钮，而是把入口、回头路、订阅、磁力、资料与榜单六件事按使用顺序重排；视觉仍是同一套「录像店货架」。</p>
+      </div>
+      <div class="split__body">
+        <article class="change-row">
+          <h3>入口收敛：首屏只留四块模块</h3>
+          <p>主菜单从十项功能收成 2×2：搜索女优、发现、收藏、设置。首屏是路标，不是功能清单：发现只放热门榜与新人榜，收藏聚合我的收藏、收藏新作、系列订阅与导出收藏，设置收拢语言、新作推送、使用统计与帮助，搜索页保留搜索历史与主菜单。独立磁力搜索不再占入口，导出也不再混进偏好设置。</p>
+        </article>
+        <article class="change-row">
+          <h3>收藏新作有回头路，每个状态都有下一步</h3>
+          <p>收藏新作以封面相册发出，相册本身挂不了键盘，所以作品之后补一条页脚：重新查询、返回收藏、主菜单。空结果、查询失败、取消收藏后的撤销、长图注回退成文本，也都给明确说明和恢复动作。理由：刚看完内容时最可能继续操作，任何一屏都不该是死路。</p>
+        </article>
+        <article class="change-row">
+          <h3>系列订阅：先给选项，再由用户订阅</h3>
+          <p>旧流程要用户猜系列名或输入 ID；现在「系列订阅」页只列我的订阅与取消动作，点「发现更多系列」进入 JavDb 公开系列目录，每页 6 项列出完整系列名、作品数与已订阅标记，点按才订阅，系列新作再按推送设置送达。新订阅以 <code>javdb:</code> 前缀保存，旧 JavBus 订阅继续有效，不需要登录任何外部站点。理由：把「找得到」放在「订阅」之前。</p>
+        </article>
+        <article class="change-row">
+          <h3>磁力退回作品场景，旧入口给引导</h3>
+          <p>磁力搜索不再单独开放：主菜单、帮助、启动消息与命令目录都去掉入口，<code>/search</code>、<code>/magnet</code>、<code>/m</code> 与直接发番号统一返回一张引导卡，指向「最新作品」或新作推送里的「磁力 番号」按钮；作品卡片、作品列表与推送里的 <code>act:magnet</code> / <code>act:copymagnet</code> 保持原样，搜索历史也不再混入番号。理由：磁力是作品的附属动作，脱离上下文只会多一次搜索。</p>
+        </article>
+        <article class="change-row">
+          <h3>资料与社媒直接摊开，收藏卡补字段</h3>
+          <p>女优档案把社媒直接写成「平台 + 可见 handle 或链接」，不必先点开链接按钮；收藏卡在 1024 字符上限内补上昵称、事务所、兴趣、三围、血型、出道与活跃、相关链接等可得字段，社媒同样内联，并移除整行社媒 / 链接按钮，只在最后保留取消收藏。理由：用户先读信息再决定动作，按钮只留当前真正要做的事；超长时回退为文本卡。</p>
+        </article>
+        <article class="change-row">
+          <h3>榜单更丰富，也更容易接下一步</h3>
+          <p>热门榜默认附头像照片卡（最多 3 张），每张带「查看资料」按钮；新人榜解析并展示出道日与作品数，有头像时同样发照片卡。两张榜底部保留「新人榜 / 热门榜」互切与主菜单，翻页与群聊回复序号查资料的用法不变。理由：名字之外，照片和出道信息帮助判断；跨榜切换省掉退回主菜单的一步。</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="split" id="reports" aria-labelledby="reports-title">
+      <div class="split__head">
+        <h2 id="reports-title">两份周期消息，也按同一排货架重排。</h2>
+        <p>每日汇总与 3 日收藏报告共用一套语法：〔 标签 〕 + 标题 + 斜体说明 + 编号条目，按钮只承担当前上下文里的动作。</p>
+      </div>
+      <div class="split__body">
+        <article class="change-row">
+          <h3>每日汇总：从「磁力墙」变成新作索引</h3>
+          <p>摘要（日期 · 女优数 · 系列数 · 作品数）+ 01 女优/系列分组 + 每部作品一行（番号/日期/标题）+ 两列「磁力 番号」按钮 + 收藏/主菜单；不再贴原始磁力串（即时通知仍保留）；系列订阅新作现在也进入每日汇总（之前汇总模式下不会被送达，已修复）。</p>
+        </article>
+        <article class="change-row">
+          <h3>3 日收藏报告：先报新作，再报其余收藏</h3>
+          <p>订阅者每 3 天收到；窗口 12-19 → 12-22（发送日往前 3 天，避免周期边界漏报）；本期新作最多列 8 部（带磁力状态与按钮），其余收藏点名，无新作时用最近作品兜底；省略 / 未查到 / 只统计最近 50 位都有说明；字段截断保证单条消息 &lt; 4096，不再因过长发送失败。</p>
+        </article>
+        <article class="change-row">
+          <h3>两种消息共用同一套语法与下一步</h3>
+          <p>〔 标签 〕 + 标题 + 斜体说明 + 编号条目；按钮是上下文动作（磁力番号 / 收藏新作 / 我的收藏 / 主菜单）；设置与帮助里也写明「每日汇总」和「3 日收藏报告」的关系，用户不再需要猜哪个是哪个。</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="impeccable" id="impeccable" aria-labelledby="impeccable-title">
+      <div class="impeccable__inner">
+        <div class="impeccable__head">
+          <h2 id="impeccable-title">用到了 Impeccable 吗？</h2>
+          <p>用到了。不是借它一句提示词，而是按它的设计流程从产品事实走到设计系统；第二轮反馈与这轮报告优化也在这套方向契约与 craft floor 内落地，没有另起一套皮肤。</p>
+        </div>
+        <ol class="process">
+          <li>
+            <h3>Context + Init</h3>
+            <p>先读取仓库、文档、现有处理器与测试，确认 Telegram 原生界面、三者均衡与全部兼容三个前提，再把产品事实写进 <code>PRODUCT.md</code>，而不是直接选颜色。</p>
+          </li>
+          <li>
+            <h3>Concept seed</h3>
+            <p>运行 <code>concept-seed --scope direction --mode operate</code>，让抽签决定方向，避免默认落回 emoji 聊天机器人。这轮指向“录像店货架”，方向选择弹层超时后按这个指定方向落地。</p>
+          </li>
+          <li>
+            <h3>Surface brief</h3>
+            <p>写下方向契约：一句论点、视觉世界与配色、用户故事、首个视口、所选形式与完成条件；它先于任何界面代码，避免实现到一半再猜方向。</p>
+          </li>
+          <li>
+            <h3>Craft floor 落到 Telegram</h3>
+            <p>把网页侧的规则翻译成聊天界面的限制：不用 emoji 充当图标，不用装饰分割线，两列键盘保持平衡，破坏性动作独立成行，所有外部文本先转义，并守住 4096 / 1024 字符上限。</p>
+          </li>
+          <li>
+            <h3>Build</h3>
+            <p>在 <code>formatters/ui.rs</code> 做共享货架原语，再改资料、作品、磁力、收藏、排行、推送、设置与帮助；同步三份 locale，并补上菜单、设置页、<code>hub:</code> 回调与三语 key 集合测试。第二轮反馈由 PM 拆成 4 条并行工作流（导航入口、系列订阅、收藏、榜单），交给 4 位员工同时落地；第三轮报告优化同样拆成并行工作流（每日汇总 / 3 日收藏报告 / 预览页），都沿用同一套「录像店货架」世界与 craft floor。</p>
+          </li>
+          <li>
+            <h3>Design system</h3>
+            <p>把最终世界写成 <code>DESIGN.md</code> 与 <code>.impeccable/design.json</code>，保留 token、组件规则、禁忌和方向契约，让下一次改动仍在这套系统里。</p>
+          </li>
+        </ol>
+        <p class="impeccable__note">流程记录：<code>impeccable context</code> → <code>init</code> → <code>concept-seed</code> → <code>surface-brief</code> → <code>craft-floor</code> → <code>document</code>。第二轮反馈与第三轮报告内容优化都在同一份方向契约与设计系统里完成，没有再起新方向。没有用它的生成图片或网页模板，因为产品表面是 Telegram 原生消息与内联键盘。本页是可交互的卡片仿真预览，也是第二轮反馈与报告优化的验收证据之一：周期消息的文案、按钮与截断通过卡片测试与本页核对；真实 Telegram 客户端截图尚未执行。</p>
+      </div>
+    </section>
+
+    <section class="split" id="map" aria-labelledby="map-title">
+      <div class="split__head">
+        <h2 id="map-title">功能都放进了哪里。</h2>
+        <p>旧命令名全部保留，落点按新的四块入口重排：下面是命令到界面的地图。磁力不再单独搜索，旧入口统一落到引导卡；每日汇总与 3 日收藏报告由推送设置触发。没有哪个功能被新的视觉语言藏起来。</p>
+      </div>
+      <div class="split__body">
+        <div class="feature-map">
+          <div class="map-item"><code>/start</code><span class="map-path">主菜单</span></div>
+          <div class="map-item"><code>/help</code><span class="map-path">设置 → 帮助（或 /help）</span></div>
+          <div class="map-item"><code>/s</code><span class="map-path">搜索女优</span></div>
+          <div class="map-item"><code>/search · /magnet · /m</code><span class="map-path">兼容引导卡（不再单独搜索）</span></div>
+          <div class="map-item"><code>/rank</code><span class="map-path">发现 → 热门榜</span></div>
+          <div class="map-item"><code>/rookie</code><span class="map-path">发现 → 新人榜</span></div>
+          <div class="map-item"><code>/history</code><span class="map-path">搜索女优 → 搜索历史</span></div>
+          <div class="map-item"><code>/fav</code><span class="map-path">资料卡「收藏」或命令</span></div>
+          <div class="map-item"><code>/unfav</code><span class="map-path">收藏卡「取消收藏」或命令</span></div>
+          <div class="map-item"><code>/myfav</code><span class="map-path">收藏 → 我的收藏</span></div>
+          <div class="map-item"><code>/favlatest</code><span class="map-path">收藏 → 收藏新作</span></div>
+          <div class="map-item"><code>/series</code><span class="map-path">收藏 → 系列订阅 / 发现系列</span></div>
+          <div class="map-item"><code>/exportfav</code><span class="map-path">收藏 → 导出收藏</span></div>
+          <div class="map-item"><code>/push</code><span class="map-path">设置 → 新作推送</span></div>
+          <div class="map-item"><code>/push digest</code><span class="map-path">设置 → 新作推送 → 每日汇总（收藏女优 + 系列）</span></div>
+          <div class="map-item"><code>开启推送</code><span class="map-path">每 3 天自动发 3 日收藏报告</span></div>
+          <div class="map-item"><code>/stats</code><span class="map-path">设置 → 使用统计</span></div>
+          <div class="map-item"><code>/language</code><span class="map-path">设置 → 语言</span></div>
+          <div class="map-item"><code>/admin</code><span class="map-path">私聊命令（仅管理员）</span></div>
+        </div>
+        <p class="map-note">兼容说明：旧命令、旧签名按钮、旧导航链接与旧语言 / 推送回调都保留；主菜单四块与各页动作由新增的 <code>hub:</code> 回调衔接：<code>hub:discover</code>、<code>hub:collection</code>、<code>hub:series</code>、<code>hub:favlatest</code>、<code>hub:stats</code>、<code>hub:exportfav</code> 与 <code>hub:seriesdiscover:&lt;page&gt;</code>，只承担无敏感数据的导航。<code>/search</code>、<code>/magnet</code>、<code>/m</code> 与直接发番号只返回磁力引导卡，不再单独搜索；旧消息里的 <code>act:magnet</code> / <code>act:copymagnet</code> 与 <code>nav:</code>、<code>lang:</code>、<code>pushmode:</code> 回调继续工作。推送方面，<code>/push digest</code> 让收藏女优与系列订阅的新作进入每日汇总；开启推送后，每 3 天自动发一次 3 日收藏报告；旧 <code>report_*</code> 版式键保留：<code>report_title</code> 仍作标题，其余旧版式键不再参与新报告渲染。</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>JavBot · 界面预览 · 反馈落地与报告优化 · 2026.12</p>
+    <p>合成演示数据 · 封面为占位图 · 非真实 Telegram 客户端截图</p>
+  </footer>
+
+  <script src="preview.js"></script>
+</body>
+</html>

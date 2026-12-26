@@ -1,4 +1,6 @@
-use crate::formatters::ui::{TranslateFn, page_header};
+use crate::formatters::ui::{
+    TranslateFn, join_blocks, nl2br_paras, rich_footer, rich_para, rich_quote, rich_title,
+};
 use crate::models::MagnetLink;
 use crate::telegram::types::InlineKeyboardMarkup;
 use crate::util::html::escape_html;
@@ -19,46 +21,62 @@ pub fn format_magnet_summary(
     empty_key: &str,
     t: TranslateFn<'_>,
 ) -> (String, Option<InlineKeyboardMarkup>) {
-    let subtitle = format!("🔍 <code>{}</code>", escape_html(query));
-    let mut lines = vec![page_header(&t("magnet_result", &[]), Some(&subtitle))];
+    let mut blocks = vec![
+        rich_title(&t("magnet_result", &[])),
+        rich_para(&format!("<b>{}</b>", escape_html(query))),
+    ];
     if !filter_label.is_empty() {
-        lines.push(t(
-            "magnet_filter_hint",
-            &[filter_label, &items.len().to_string()],
-        ));
+        blocks.push(rich_para(&format!(
+            "<i>{}</i>",
+            t(
+                "magnet_filter_hint",
+                &[&escape_html(filter_label), &items.len().to_string()],
+            )
+        )));
     }
-    lines.push(String::new());
-    lines.extend(detail_lines.iter().cloned());
+    if !detail_lines.is_empty() {
+        blocks.push(rich_quote(&detail_lines.join("<br>")));
+    }
     if items.is_empty() {
-        lines.push(t(empty_key, &[]));
-        return (lines.join("\n"), None);
+        // `magnet_no_result` is multi-line; plain newlines collapse inside rich
+        // HTML, so render each line through `nl2br_paras` as block markup.
+        blocks.push(nl2br_paras(&t(empty_key, &[])));
+        return (join_blocks(&blocks), None);
     }
-
     for (offset, item) in items.iter().take(MAX_ITEMS).enumerate() {
         let idx = offset + 1;
         let title = item.title.trim();
-        lines.push(format!("<b>🎯 {idx}\u{fe0f}\u{20e3}</b>"));
         let title_part: String = title.chars().take(TITLE_CAP).collect();
         let shown_title: String = if title_part.is_empty() {
             query.to_string()
         } else {
             title_part
         };
-        lines.push(t("magnet_item_title", &[&escape_html(&shown_title)]));
-        let zm = if has_flag(item, "中字") {
-            t("magnet_yes", &[])
-        } else {
-            t("magnet_no", &[])
-        };
-        lines.push(t("magnet_item_zm", &[&zm]));
-        lines.push(t("magnet_item_size", &[&escape_html(&item.size)]));
+        blocks.push(rich_para(&format!(
+            "<code>{idx:02}</code>  <b>{}</b>",
+            escape_html(&shown_title)
+        )));
+        let mut meta: Vec<String> = Vec::new();
+        if !item.size.trim().is_empty() {
+            meta.push(escape_html(&item.size));
+        }
+        if has_flag(item, "中字") {
+            meta.push(t("magnet_tag_subs", &[]));
+        }
         if item.seeders > 0 {
-            lines.push(t("magnet_item_seeders", &[&item.seeders.to_string()]));
+            meta.push(t("magnet_item_seeders", &[&item.seeders.to_string()]));
         }
-        if !item.magnet.is_empty() && item.magnet.starts_with("magnet:") {
-            lines.push(format!("<code>{}</code>", escape_html(&item.magnet)));
+        let magnet_line = (!item.magnet.is_empty() && item.magnet.starts_with("magnet:"))
+            .then(|| format!("<code>{}</code>", escape_html(&item.magnet)));
+        let meta_line = (!meta.is_empty()).then(|| meta.join(" · "));
+        if let Some(line) = match (meta_line, magnet_line) {
+            (Some(meta), Some(magnet)) => Some(format!("{meta}<br>{magnet}")),
+            (Some(meta), None) => Some(meta),
+            (None, Some(magnet)) => Some(magnet),
+            (None, None) => None,
+        } {
+            blocks.push(rich_para(&line));
         }
-        lines.push(String::new());
     }
 
     let sources: BTreeSet<&str> = items
@@ -69,10 +87,10 @@ pub fn format_magnet_summary(
         .collect();
     if !sources.is_empty() {
         let joined = sources.into_iter().collect::<Vec<_>>().join(" + ");
-        lines.push(t("magnet_source_line", &[&joined]));
+        blocks.push(rich_footer(&t("magnet_source_line", &[&joined])));
     }
 
-    (lines.join("\n"), None)
+    (join_blocks(&blocks), None)
 }
 
 #[cfg(test)]
@@ -81,16 +99,12 @@ mod tests {
 
     fn t(key: &str, args: &[&str]) -> String {
         let template = match key {
-            "magnet_result" => "磁力结果",
+            "magnet_result" => "磁力搜索",
             "magnet_filter_hint" => "过滤 {} 共 {} 条",
-            "magnet_item_title" => "标题：{}",
-            "magnet_yes" => "有",
-            "magnet_no" => "无",
-            "magnet_item_zm" => "中字：{}",
-            "magnet_item_size" => "大小：{}",
-            "magnet_item_seeders" => "做种：{}",
+            "magnet_tag_subs" => "中字",
+            "magnet_item_seeders" => "做种 {}",
             "magnet_source_line" => "来源：{}",
-            "magnet_no_result" => "无结果",
+            "magnet_no_result" => "未找到\n相关",
             other => other,
         };
         let mut out = template.to_string();
@@ -124,13 +138,16 @@ mod tests {
         let (text, markup) =
             format_magnet_summary("ABC-123", &items, &detail, "中字", "magnet_no_result", &t);
         assert!(markup.is_none());
-        assert!(
-            text.starts_with("<b>磁力结果</b>\n<i>🔍 <code>ABC-123</code></i>\n━━━━━━━━━━━━━━━━")
-        );
-        assert!(text.contains("过滤 中字 共 3 条\n\n<b>详情</b>"));
-        assert!(text.contains("<b>🎯 1️⃣</b>\n标题：Title A\n中字：有\n大小：1.2GB\n做种：12\n<code>magnet:?xt=urn:btih:ABC</code>"));
-        assert!(text.contains("<b>🎯 2️⃣</b>\n标题：Title B\n中字：无\n大小：1.2GB\n<code>magnet:?xt=urn:btih:ABC</code>"));
-        assert!(text.ends_with("来源：javbus + sukebei"));
+        assert!(text.starts_with(
+            "<h3>磁力搜索</h3>\n\n<p><b>ABC-123</b></p>\n\n<p><i>过滤 中字 共 3 条</i></p>\n\n<blockquote><b>详情</b></blockquote>\n\n"
+        ));
+        assert!(text.contains(
+            "<p><code>01</code>  <b>Title A</b></p>\n\n<p>1.2GB · 中字 · 做种 12<br><code>magnet:?xt=urn:btih:ABC</code></p>"
+        ));
+        assert!(text.contains(
+            "<p><code>02</code>  <b>Title B</b></p>\n\n<p>1.2GB<br><code>magnet:?xt=urn:btih:ABC</code></p>"
+        ));
+        assert!(text.ends_with("<footer>来源：javbus + sukebei</footer>"));
     }
 
     #[test]
@@ -139,11 +156,26 @@ mod tests {
             .map(|i| item(&format!("{} {}", "x".repeat(70), i), "src", 0, &[]))
             .collect();
         let (text, _) = format_magnet_summary("", &items, &[], "", "magnet_no_result", &t);
-        assert!(!text.contains("🎯 6"));
+        assert!(!text.contains("<code>06</code>"));
         assert!(!text.contains(&"x".repeat(61)));
-        assert!(text.contains(&format!("标题：{}", "x".repeat(60))));
+        assert!(text.contains(&format!("<b>{}</b></p>", "x".repeat(60))));
         let (empty_text, _) = format_magnet_summary("q", &[], &[], "", "magnet_no_result", &t);
-        assert!(empty_text.ends_with("\n\n无结果"));
+        assert!(
+            empty_text.ends_with("<p>未找到<br>相关</p>"),
+            "text={empty_text}"
+        );
+        // Regression: multi-line empty copy must never leave bare newlines or
+        // nested <p> blocks inside a paragraph; blocks only meet at `\n\n`.
+        assert!(
+            empty_text.contains("</p>\n\n<p>未找到<br>相关</p>"),
+            "text={empty_text}"
+        );
+        for block in empty_text.split("\n\n") {
+            assert!(!block.contains('\n'), "bare newline in block: {block}");
+            assert!(!block.contains("<p><p>"), "nested paragraph: {block}");
+            assert!(!block.contains("</p></p>"), "nested paragraph: {block}");
+        }
+        assert_eq!(empty_text.matches("<p>").count(), 2, "text={empty_text}");
         let title_less = vec![MagnetLink {
             title: String::new(),
             ..Default::default()
@@ -156,6 +188,37 @@ mod tests {
             "magnet_no_result",
             &t,
         );
-        assert!(text.contains("标题：fallback-query"));
+        assert!(text.contains("<b>fallback-query</b></p>"));
+    }
+
+    #[test]
+    fn omits_missing_meta_and_magnet_segments() {
+        let query_only = vec![MagnetLink {
+            title: "Only Title".to_string(),
+            ..Default::default()
+        }];
+        let (text, _) = format_magnet_summary("Q", &query_only, &[], "", "magnet_no_result", &t);
+        assert!(text.contains("<p><code>01</code>  <b>Only Title</b></p>"));
+        assert!(!text.contains("<footer>"));
+        assert_eq!(text.matches("<p>").count(), 2, "text={text}");
+        assert!(!text.contains("<br>"));
+
+        let magnet_only = vec![MagnetLink {
+            title: "Mag".to_string(),
+            magnet: "magnet:?xt=urn:btih:M".to_string(),
+            ..Default::default()
+        }];
+        let (text, _) = format_magnet_summary("Q", &magnet_only, &[], "", "magnet_no_result", &t);
+        assert!(text.contains("<p><code>magnet:?xt=urn:btih:M</code></p>"));
+        assert!(!text.contains("<br>"));
+
+        let meta_only = vec![MagnetLink {
+            title: "Meta".to_string(),
+            size: "900MB".to_string(),
+            ..Default::default()
+        }];
+        let (text, _) = format_magnet_summary("Q", &meta_only, &[], "", "magnet_no_result", &t);
+        assert!(text.contains("<p>900MB</p>"));
+        assert!(!text.contains("<br>"));
     }
 }

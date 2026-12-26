@@ -12,37 +12,90 @@
 
 ## 与 Python 版的对应
 
-- **保留**：环境变量与默认值、命令菜单/帮助/启动消息目录、i18n 三语翻译、导航与签名回调 token 格式、HTML 模板和截断规则、收藏/历史/榜单/磁力/推送交互流程、SQLite 15 张表/索引、`data/` 文件布局、健康检查语义、后台任务调度语义。
+- **保留**：环境变量与默认值（`RANK_FEATURE_AVATARS` 默认值按本轮产品决定改为开启）、既有命令解析（`/search` `/magnet` `/m` 保留解析但返回引导卡）、三语翻译（既有 i18n key 全部保留；第二轮新增 27 个、报告内容优化新增 22 个，三份 locale 均 389 键）、导航与签名回调 token 格式、收藏/历史/榜单/磁力/推送交互流程、SQLite 15 张表/索引、`data/` 文件布局、健康检查语义、后台任务调度语义。
+- **未改变的隐藏契约**：旧 2 段回调 token 仍被拒绝；`favnow`/`unfavnow` 单次消费；明文广播仅用于 `nav:`，且 `nav:` 页面与 `src,page,sort,limit` 参数白名单未放宽；`push_outbox` 租约与 `user_seen_works` 去重；日期专用串不做时区平移；`escape_html` 覆盖所有拼入 HTML 的用户/外部数据。
+- **界面重构（2026-12-22）**：
+  - 采用「录像店货架」视觉语言，`formatters/ui.rs` 提供 `shelf_tag`、`card_header`、`join_meta`、`section`、`join_blocks` 基础件；卡片统一以 `〔 标签 〕` 开头，配标题、斜体说明、`01` 编号条目、留白分层与两列键盘；移除用户文案里的装饰 emoji。
+  - 第一轮把主菜单扩展为 10 个入口；第二轮按用户反馈收敛为 2×2 四入口（搜索女优 / 发现 / 收藏 / 设置）：发现页只放热门榜/新人榜，收藏页聚合我的收藏、收藏新作、系列订阅、导出收藏，设置页聚合语言、推送、使用统计、帮助，搜索页自带搜索历史。
+  - 独立磁力搜索退出公开界面：主菜单、帮助、启动消息、Telegram 命令菜单不再出现 `/search` 等入口；`/search`、`/magnet`、`/m` 与自由文本番号只返回引导卡；`act:magnet`/`act:copymagnet` 仅在作品详情、作品列表、新作推送等上下文保留；`run_magnet_reply` 不再写搜索历史，历史页过滤旧番号记录。
+  - 系列订阅改为「公开选项 → 用户订阅 → 机器人送达」：`/series` 页点「发现可订阅系列」读取 JavDb 公开系列目录（每页 6 项的连续窗口，覆盖 JavDb 每页 60 项），订阅 ID 以 `javdb:` 前缀保存；`get_series_latest_ids` 按前缀分流 JavDb/JavBus，旧 JavBus 订阅继续有效；作品详情正文显示系列名并保留订阅按钮。
+  - 收藏新作的空、失败与完成状态都带返回/重试入口；成功后在作品消息之后追加「重新查询 / 返回收藏 / 主菜单」页脚。
+  - 资料卡与收藏卡把社媒直接写在正文（平台 + 可见 handle/链接），收藏卡移除社媒/链接按钮行，并补充昵称、事务所、兴趣等可得字段；完整资料仍在资料卡。
+  - 热门榜默认附带头像照片卡与「查看资料」按钮；新人榜解析 joyu-data 的出道日、作品数与头像，列表展示元数据并同样发送头像卡；两个榜单键盘可互相切换。
+  - 新增无敏感数据的 `hub:discover`、`hub:collection`、`hub:seriesdiscover:<page>`（原有 `hub:series` / `hub:favlatest` / `hub:stats` / `hub:exportfav` 保留）；全部旧命令、`nav:`、`act:`、`lang:`、`pushmode:` 回调与旧消息按钮继续可用，旧 `nav:page:magnet` 与旧番号历史入口降级为引导卡/过滤。
+  - 旧 HTML 模板由新卡片结构替换；数据截断上限沿用既有值，并保留照片收藏卡 caption 超过 1023 字符时回退为文本的保护。
+  - 每日汇总与 3 日收藏报告重排内容：每日汇总改为新作索引（`〔 每日汇总 〕` + `今日新作 · N 部` + 日期/女优数/系列数 + `01` 分组 + 每部作品一行 + 两列 `磁力 番号` + `收藏`/`主菜单`，不再贴原始磁力串；即时通知继续保留可复制原始磁力）；系列订阅新作现在也进入每日汇总，修复了 `claim_push_outbox` 汇总分支只接受收藏来源导致汇总模式下系列新作不送达的问题。
+  - 3 日收藏报告改为有界速报：发送日往前 3 天（含发送日）的窗口内先报近 3 日新作（最多 8 部、每女优最多 2 部，带磁力数量或「磁力待补」），再点名其余暂无新作的收藏（最多 12 个名字）；无新作时用最近作品兜底；省略、未查到与只统计最近 50 位都有说明；只对入列作品与兜底作品查询磁力数量；底部固定 `收藏新作`/`我的收藏` 与 `主菜单`。所有字段先按上限截断再转义，单条消息守 4096 字符。旧 `report_*` 版式键保留：`report_title` 仍作报告标题，`report_latest` / `report_resource_*` / `report_no_works` 等其余旧版式键不再参与新报告渲染。
+  - 设置与帮助补充说明两种推送模式与 3 日收藏报告的关系（`settings_push_hint`、`push_digest_enabled_msg`、`help_push_note`）；`push_digest_title` 改为 `今日新作 · N 部`。
 - **实现差异**：
   - 使用自研轻量 Telegram Bot API 客户端（reqwest + serde），不依赖 python-telegram-bot / teloxide；支持 multipart 图片/文档上传、sendMediaGroup 相册、编辑媒体、回调应答、菜单设置。
-  - 最新作品封面与 `/favlatest` 使用 `sendMediaGroup` 相册（2–10 项；单项、失败或超限时回退逐条照片 + 磁力按钮与文本），与 Python 版行为一致；已用真实 Bot API 验证 `send_media_group` 2 项成功。
-  - JavDb/MissAV/图片抓取使用 reqwest（rustls）并在需要时调用系统 `curl` 作为浏览器 TLS/Cloudflare 兜底，不依赖 curl_cffi 或 Python。
-  - 榜单/排行的缓存键、TTL、并行聚合与超时预算按原语义实现；个别同步/异步边界以 tokio 等价任务实现。
-  - 搜索取消通过全局 pending map + `CancellationToken` 实现，交互语义（token 单次校验、忙碌回调 toast、按用户串行）保持一致。
-- **未改变的隐藏契约**：旧 2 段回调 token 仍被拒绝；`favnow`/`unfavnow` 单次消费；明文广播仅用于 `nav:`；`push_outbox` 租约与 `user_seen_works` 去重；日期专用串不做时区平移。
+  - 最新作品封面与 `/favlatest` 使用 `sendMediaGroup` 相册（2–10 项；单项、失败或超限时回退逐条照片 + 磁力按钮与文本），与 Python 版行为一致。
+  - JavDb/MissAV/图片抓取使用 reqwest（rustls）并在需要时调用 `curl` 作为浏览器 TLS/Cloudflare 兜底；JavDb 在非 2xx、Cloudflare 挑战页或网络错误时都会触发兜底；榜单/排行缓存键、TTL、并行聚合与超时预算按原语义实现。
+  - 搜索取消通过全局 pending map + `CancellationToken` 实现；`/series` 提供 JavDb 系列目录发现、订阅与取消，并支持系列新作推送；3 日收藏报告仅发送给开启推送且有收藏的用户，窗口为发送日往前 3 天（含发送日），最多检查最近收藏的 50 位，只对入列作品查询磁力数量。
+  - JavDb 系列目录（`/series?page=N`）与系列详情（`/series/{id}`）复用既有 2s 串行限速、缓存与 curl 兜底；单元测试使用内联 HTML fixture，不访问网络。
 
 ## 已执行验证
 
-- 离线测试：`cargo test --workspace` → 58 passed, 0 failed（lib 46 + foundation 11 + inbound_e2e 1；覆盖番号/导航/时区/安静时段/TTL 缓存/签名回调/SQLite 收藏与推送 outbox/HTML 格式化器/HTML 解析器/服务纯函数/i18n，以及使用本地 mock Telegram API 的入站命令与回调全链路）。
-- 入站 mock Telegram 端到端测试（`tests/inbound_e2e.rs`）：验证 `/start`、`/help`、`nav:page:settings`、`lang:ja_JP`、`pushmode:off`、签名 `copymagnet` 动作、旧回调失效提示，以及 `/myfav`、`/history`、`/stats`、`/push`、`/exportfav`、`/favlatest`、`/admin`、`/language en_US`、`/fav`、`/unfav`、`/s`、`/search` 均通过 Telegram API 正确响应并持久化语言/推送设置；测试过程中发现并修复了 i18n 语言映射查找错误（原实现按 key 查语言表，导致返回原始 key）。
-- 静态检查：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
-- 构建：`cargo build --workspace --release` 通过。
-- CLI 冒烟：
-  - `javbot version` → `javbot 1.1.0`，退出码 0。
-  - `javbot check-config --json`：缺 Token 时返回 JSON 错误并退出 1；配置 Token 后返回脱敏配置并退出 0。
-  - `javbot healthcheck`：临时 SQLite + 新鲜心跳返回 `ok` 退出 0；删除心跳返回 `heartbeat stale` 退出 1。
-- 真实 Telegram 联网验证（2026-12-21，使用临时测试 Bot Token，未写入项目文件）：
-  - `getMe` 成功。
-  - 直接调用客户端：`send_message` 成功（message_id=396）、multipart 字节 `send_photo` 成功（message_id=397）、`send_media_group` 2 张成功（count=2）。
-  - `javbot serve` 真实运行：启动消息发送成功、命令菜单设置无报错、JavDb 排行榜后台预热 page 1–3 各 20 人成功、心跳文件写入、`javbot healthcheck` 返回 `ok` 退出 0、SIGTERM 后记录“收到退出信号，正在关闭”并退出。
-- 真实外部数据探测（`crates/javbot-core/examples/live_probe.rs`）：
-  - `三上悠亚` / `河北彩花` 资料查询 found=true，返回 10 部最新作品、Wikipedia 链接、别名与 extra_info。
-  - 热门榜 page=1 返回 5 条；新人榜返回 123 条。
-  - `SSIS-123` 磁力查询返回 5 条 Sukebei 结果；该次 JavBus 返回 driver-verify 页面、MissAV 返回 Cloudflare 403，服务层记录为 failed 来源并继续返回 Sukebei 结果（真实网络环境下抓取源的预期降级）。
-- Docker：
-  - `docker build --progress=plain -t javbot-rust:test -t javbot-rust-javbot .` 成功，镜像约 128MB；最终修复后已重新构建。
-  - 容器运行真实 Token 启动成功；`docker exec javbot-rust-test javbot healthcheck` 返回 `ok` 退出 0；日志包含启动消息与排行榜预热。测试容器随后已清理。
-  - `docker compose up -d --build` 编排启动验证成功，容器状态 `Up (healthy)`，`docker compose exec -T javbot javbot healthcheck` 返回 `ok`；随后 `docker compose down -v` 清理并移除临时 `.env`。
-- rust-anything spec check：用例 `version` 已批准；`rust-anything spec check` 返回 `done: true`，`fmt`、`clippy`、`cargo test`、`unsafe`、`placeholders` 全部通过（退出码 0）。
-- 父项目基线：Python `pytest tests/unit` → 958 passed, 1 failed；失败为原有时间相关用例 `test_handlers_favorites.py::TestFavlistAction::test_card_carries_profile_aliases_and_social_links`（当前日期超出其 14 天“新作”窗口预期），与本次重写无关。
-- 未执行项：真实 Telegram 用户账号发起的入站 update（Bot Token 无法伪造用户消息；已用本地 mock Telegram API 覆盖全部入站路由与回调，真实网络仅验证了出站发送、轮询与生命周期）。
+### 2026-12-26 对话界面 v3（Telegram 原生卡片）后（当前）
+
+- **调研依据**（2026-12-26 抓取 `https://core.telegram.org/bots/api` 与 `/bots/api-changelog`，当前 Bot API 10.5，2026-11-22）：9.4（2026-02-09）按钮 `style` = `primary`/`success`/`danger`；10.1（2026-06-11）Rich Messages（`sendRichMessage`、`editMessageText` 的 `rich_message`，上限 32768 字符 / 500 块 / 16 层嵌套，必须显式块标签）；10.3（2026-08-24）按钮 `disabled`（`DisabledButton {}`）；10.5 当前版本。采用 style、Rich HTML 与 disabled；未采用 `date_time` 实体、`icon_custom_emoji_id`、群聊 Ephemeral、`<tg-button>` 等。详见 `docs/ui-redesign-v3.md`。
+- **改了什么**：
+  - 标题先行：去掉 `〔 标签 〕` 货架标签与 `shelf_tag`/`card_header` 用户输出；文字卡片用 Rich Messages（`<h3>` 标题 + `<p>` 导语/内容 + 最多一块 `<footer>`；帮助分组与长列表用 `<details><summary>`；统计用 2 列 `<table bordered striped>`；`01` 编号条目保留），照片卡片 caption 保持普通 HTML（`<b>` 标题，≤1024 字符，超限/无图回退文本）。`formatters/ui.rs` 新增 `rich_title`/`rich_heading`/`rich_para`/`rich_footer`/`rich_quote`/`rich_details`/`rich_table`/`caption_title`/`nl2br_paras`/`rich_to_basic_html`。
+  - 发送链路：`TelegramClient::send_rich_message`、`edit_message_rich_text`（请求体 `rich_message: {html, skip_entity_detection: true}`）、`send_card`（rich 失败用 `rich_to_basic_html` 降级 `sendMessage` HTML）、`send_chat_action`、`set_my_description`/`set_my_short_description`；`Message.rich_message` 用于会话恢复；`ActivityManager::SessionForm::Rich` / `show_rich`（原地编辑、`is_not_modified` 视为成功、编辑失败发新删旧、发送失败降级普通 HTML）；`handlers::common::edit_html_or_send` 富文本编辑优先。启动时按三语设置机器人短描述与描述（含默认语言回退）。
+  - 按钮：`InlineKeyboardButton.style` 语义化（`primary` 每屏最多 1 个；`success` 收藏/订阅与当前激活状态；`danger` 移除类单独成行）；设置页当前语言/推送模式改为 `disabled + success`、无 `callback_data`/`url`（`InlineKeyboardButton::disabled`），去掉 `✓ ` 前缀；导航按钮默认无色。
+  - 交互反馈：女优搜索、作品加载、作品详情、磁力搜索、热门榜/新人榜、收藏新作、系列发现开始前 `send_chat_action("typing")`（best-effort）；回调 answer 行为不变。
+  - 文案：新增 `bot_short_description`/`bot_description`（三语同步，短描述 ≤120 / 描述 ≤512）；`bot_welcome` 改为 `<br>` 两句正文；`rank_error`/`rank_still_loading` 改为纯句；`rank_cached` 去掉 `<i>`；三份 locale 均为 **391 键**（原 389 + 2），key 集合一致，新 key 进入 `services/i18n.rs` 必需 key 测试。
+- **兼容性未变项**：回调 token 格式与 `favnow`/`unfavnow` 单次消费、`nav:` 白名单（`src,page,sort,limit`）、`hub:` 快捷入口载荷、2×2 主菜单四入口、命令集合（`/search` `/magnet` `/m` 仍为引导卡）、三语 key 集合一致、消息正文 ≤4096 / caption ≤1024、外部数据先 `escape_html`、推送/每日汇总/3 日收藏报告逻辑（汇总与报告改为 Rich 卡片输出，业务规则与字段上限不变）、SQLite schema 与缓存布局。
+- **实际验证**（本轮真实运行）：
+  - `cargo fmt --all -- --check` → 通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → 通过。
+  - `cargo test --workspace` → **187 passed, 0 failed**（lib 160 + foundation 13 + inbound_e2e 14 + 0 doc tests）。v3 新增覆盖：`formatters::ui` 富文本基础件/表格/`nl2br_paras`/`rich_to_basic_html` 降级（h3/h4→b，p/br→换行，footer→i，details→summary+正文，table→「单元 · 单元」行，hr 删除，基础行内标签保留）；`telegram::api` 的 `send_rich_message`/`edit_message_rich_text`/`send_card`（成功与 400 降级）/`send_chat_action`/`set_my_description`/`set_my_short_description`；`telegram::types` 的 style/disabled 序列化与 `Message.rich_message`；`activity` 的 `show_rich` 发送/原地编辑/编辑失败发新删旧/发送失败降级、`SessionForm::Rich` 恢复优先级；`app` 启动三语 bot 描述；菜单/帮助/设置/统计/历史/系列/管理页的 v3 富文本结构（无标签行、无嵌套 `<p>`、设置页 disabled+success）；`formatters::profile`/`rankings`/`push`/`report`/`magnets`/`favorites` 的标题先行与按钮语义；E2E `inbound_e2e` 覆盖 `/start` 与回调走 `sendRichMessage` / `editMessageText(rich_message=…)`、`skip_entity_detection: true`、rich 会话恢复与原地编辑、无会话回退为新 rich 消息、富文本发送失败降级 `sendMessage` HTML、设置页 disabled 按钮无 `callback_data`/`url`、`sendChatAction typing`、榜单/磁力卡片 rich 块与状态回退。
+  - `cargo run -p javbot-core --example ui_preview` → 输出三语 24 张卡片（PROFILE / PUSH / DIGEST / REPORT / REPORT QUIET / MAGNETS / FAVORITE / RANKING × 3），已目检：每日汇总与 3 日报告为 `<h3>`/`<p><i>`/`<h4>`/`<footer>` Rich 结构、无 `〔 标签 〕`；资料、收藏、即时推送与榜单头像为普通 HTML caption（`<b>` 标题，≤1024 回退文本）；无原始磁力串进入汇总/报告。
+- **未执行**：真实 Telegram 客户端视觉截图（无真实会话与客户端环境，未做真机渲染截图/视觉回归）；`docs/ui-preview/index.html` 静态预览未按 v3 重画（仍为上一轮「录像店货架」版式示意，页头已加说明指向 `docs/ui-redesign-v3.md` 与 `ui_preview` 输出）；真实网络下发送 Rich 消息的上线冒烟（mock 覆盖请求体与降级路径）。上线前建议在 Telegram iOS/Android/Desktop 私聊触发一次 `/start`、`/help`、`/settings`、榜单与每日汇总目检。
+
+### 2026-12-22 报告内容优化后（记录保留）
+
+- `cargo fmt --all -- --check` → 通过。
+- `cargo clippy --workspace --all-targets -- -D warnings` → 通过。
+- `cargo test --workspace` → **137 passed, 0 failed**（lib 116 + foundation 13 + inbound_e2e 8）。新增覆盖：
+  - 每日汇总：`format_digest` 的收藏/系列混合分组与顺序（收藏在前、系列在后且各自稳定）、作品按日期降序与未知日期置后、`1 位女优 · 1 个系列` 摘要、系列分组 `系列 · 名称`、转义与截断（分组 30/24、番号 24、日期 16、标题 48 字符）、两列磁力按钮与 `收藏`/`主菜单` 页脚、签名 `act:magnet` 解析回番号、无原始磁力串、空列表与未知日期；DB 层 `digest_claims_series_only_outbox_rows`（系列来源可在汇总模式被认领）与 `digest_dedupes_favorite_and_series_source_for_same_work`（同一作品收藏来源优先）；E2E `digest_delivers_favorite_and_series_works_as_index_card` 验证 mock Telegram 下收藏 + 系列新作合成一条汇总消息、键盘布局、页脚回调与 `user_seen_works` 写入。
+  - 3 日收藏报告：窗口 `today-3..=today`（含跨年）；近期日期仅接受区间内可解析的 `YYYY-MM-DD`（起止边界、区间外、未来、未知、空、畸形日期）；最近/安静/未查到分类；按最新作品日期降序分组、每女优最多 2 部、总共最多 8 部与省略计数；完整报告、无新作兜底（最近作品 + 其余收藏）、全部未查到单段状态、省略/未查到/仅统计 50 位的说明顺序与精确文案；转义与截断；两列磁力按钮与 `收藏新作`/`我的收藏`/`主菜单` 页脚及回调；对抗性输入下可见文本（去标签并反转义后）< 4096。磁力数量只对入列作品与兜底最近作品查询由 `fill_magnet_counts` 保证（代码审查，无真实网络断言）。
+  - i18n：三份 locale 均 389 键且 key 集合一致；`tag_digest`、`tag_report`、`push_digest_hint`、`report_subtitle` 等新 key 进入必需 key 测试；帮助新增推送/报告说明行。
+- `cargo build --workspace --release` → 通过。
+- `cargo run -p javbot-core --example ui_preview` → 输出三语资料、即时推送、每日汇总、3 日收藏报告（有/无新作）、磁力、收藏与榜单卡片，已目检摘要、分组、作品行、磁力状态与按钮行。
+- 网页交互预览（`docs/ui-preview/`，`http://127.0.0.1:8765/`）本机 Chrome 实测：22 个界面均可从侧栏到达；每日汇总含 5 个磁力按钮 + `收藏`/`主菜单`；3 日收藏报告含 3 个磁力按钮 + `收藏新作`/`我的收藏`/`主菜单`；无新作报告含 `磁力 SSIS-990` + 页脚；两屏正文均不含 `magnet:?xt=`；设置与帮助正文含 3 日报告说明；1440×1000 与 390×844 无横向溢出；控制台 0 错误。预览为合成演示数据。
+- **未执行**：没有真实 Telegram Bot 会话与客户端截图环境，未对真实客户端渲染做截图/视觉回归；没有在真实网络下触发一次每日汇总或 3 日收藏报告（单测/E2E 覆盖数据收集、格式化与 mock 发送；真实 JavBus 资料/磁力查询与发送仍需上线冒烟）。上线前建议在 Telegram 私聊把推送切到「每日汇总」观察一天，并确认 3 日收藏报告实际到达。
+
+### 2026-12-22 第二轮反馈后（记录保留）
+
+- `cargo fmt --all -- --check` → 通过。
+- `cargo clippy --workspace --all-targets -- -D warnings` → 通过。
+- `cargo test --workspace` → **111 passed, 0 failed**（lib 91 + foundation 13 + inbound_e2e 7）。新增覆盖：
+  - 导航：主菜单 2×2 四入口、`hub:discover` / `hub:collection` 原地刷新、搜索页历史入口、设置页统计/帮助（导出移至收藏）、`/help` 与命令目录不再出现 `/search`、`/search` `/magnet` `/m` 与自由文本番号返回引导卡且不写历史/不增磁力统计、`act:magnet` / `act:copymagnet` 前缀保留、历史过滤旧番号记录。
+  - 系列订阅：JavDb 公开目录解析（名称/作品数/畸形项/Cloudflare 空页）、6 项窗口对 60 项源页的映射与末页判定、`javdb:` 前缀已订阅标记、订阅/取消的 `list` / 详情 / `discover:<page>` 载荷与原地刷新、JavDb 系列作品 ID 复用作品解析、作品详情正文系列名转义与截断、新作检查按前缀分流且旧 JavBus 订阅仍生效。
+  - 收藏与资料：收藏新作页脚键盘（重新查询／返回收藏／主菜单）在成功、空、失败与无封面路径的一致性，照片收藏卡 caption <1024 回退文本，社媒内联（平台 + handle／host-path、去重 @、8 条上限、非 http(s) 不生成链接、HTML 转义），收藏卡移除社媒／链接按钮行并补充昵称/事务所/兴趣，live 与存储快照回退。
+  - 榜单：`RANK_FEATURE_AVATARS` 默认开启、头像卡在命令与翻页回调两条路径发送且上限 3 张并附「查看资料」签名回调、翻页/跨榜时清理旧页附件且绝不删除主消息或外来消息、新人榜解析头像/出道日/作品数（含跨年与缺省）、新人元数据行、跨榜键盘与页码守卫、热门榜回复序号查资料保留。
+  - 官网口径：三份 locale 均 367 键且 key 集合一致，新增 27 个界面 key 全部存在。
+- `cargo build --workspace --release` → 通过。
+- `cargo run -p javbot-core --example ui_preview` → 输出三语资料／推送／磁力／收藏／榜单卡片，已检查资料卡「社媒」段落与内联链接结构。
+- 网页交互预览（`docs/ui-preview/`，静态服务 `http://127.0.0.1:8765/`）用本机 Chrome 实测：19 个界面均可从侧栏与手机按钮到达；主菜单 4 键、发现 3 键、收藏 5 键；收藏新作 3 条消息后页脚为「重新查询／← 收藏／主菜单」；热门榜 4 条消息含 3 张 `#01`–`#03` 头像卡；发现系列显示已订阅标记、4 个订阅按钮、下一页与我的订阅；点击订阅按钮出现 toast；帮助正文不含 `/search`；1440×1000 与 390×844 均无横向溢出；控制台 0 错误。预览内容为合成演示数据与占位封面。
+- **未执行**：没有真实 Telegram Bot 会话与客户端截图环境，未对真实客户端渲染做截图/视觉回归；上线前需在 Telegram iOS/Android/Desktop 上目检一次。独立 QA 子智能体因模型配额中断，最终逐条核对与浏览器验收由 lead 亲自完成。
+
+### 2026-12-22 第一轮界面重构后（记录保留）
+
+- `cargo fmt --all -- --check` → 通过；`cargo clippy --workspace --all-targets -- -D warnings` → 通过。
+- `cargo test --workspace` → 76 passed（当时基线：lib 58 + foundation 13 + inbound_e2e 5）；`cargo build --workspace --release` → 通过。
+- 界面目检：`cargo run -p javbot-core --example ui_preview` 三语卡片输出已人工检查。
+
+### 此前验证记录（2026-12-21 及以前，本轮未重跑）
+
+- 真实 Telegram 联网验证：`getMe`、`sendMessage`、multipart `send_photo`、`send_media_group` 2 张、`javbot serve` 启动/命令菜单/排行榜预热/心跳/优雅退出。
+- 真实外部数据探测（`examples/live_probe.rs`）：`三上悠亚` / `河北彩花` 查询、热门榜与新人榜、`SSIS-123` 磁力聚合；JavBus 验证页 / MissAV 403 时 Sukebei 结果仍返回。
+- Docker 镜像构建、容器内 `healthcheck` 与 `docker compose` 启动 / 健康检查 / 清理。
+- `rust-anything spec check` 对已批准 `version` 用例通过；fmt、clippy、test、unsafe、placeholders 全部通过。
+- 旧版基线：`pytest tests/unit` → 958 passed, 1 failed（原有时间相关失败，与本项目重写无关）。
+
+## 未执行项
+
+- 真实 Telegram 用户账号发起的入站 update（Bot Token 无法伪造用户消息；由本地 mock Telegram API 覆盖全部入站路由与回调）；旧版真实网络验证只证明出站发送、轮询与生命周期。
+- 真实 Telegram 客户端对重构后界面的视觉检查（见上）。

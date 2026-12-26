@@ -7,8 +7,9 @@ use crate::services::sources::missav::MissavService;
 use chrono::{Datelike, NaiveDate, Utc};
 use parking_lot::Mutex;
 use regex::Regex;
-use scraper::Html;
-use std::collections::HashMap;
+use scraper::{ElementRef, Html};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -19,12 +20,60 @@ const OVERALL_TIMEOUT_S: f64 = 30.0;
 
 static DEBUT_DATE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{1,2})月(\d{1,2})日").unwrap());
+static WORKS_COUNT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)\s*本").unwrap());
 
-pub fn parse_recent_debuts(html: &str, today: NaiveDate) -> Vec<ActorSearchResult> {
+/// One entry of joyu-data's recent-debut list, including the optional avatar
+/// and the debut metadata parsed from the card's `.sub` line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RookieEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub avatar: String,
+    /// Debut display: `MM-DD` when it falls in the current year,
+    /// `YYYY-MM-DD` when it rolled over from the previous year.
+    pub debut: String,
+    #[serde(default)]
+    pub works_count: Option<i64>,
+}
+
+fn parse_avatar_url(card: &ElementRef<'_>) -> String {
+    let Some(img) = card.select(&selector(".ph img")).next() else {
+        return String::new();
+    };
+    let mut src = img.attr("src").unwrap_or("").trim().to_string();
+    if src.is_empty() {
+        src = img.attr("data-src").unwrap_or("").trim().to_string();
+    }
+    if src.is_empty() {
+        return String::new();
+    }
+    if src.starts_with("http://") || src.starts_with("https://") {
+        src
+    } else if let Some(rest) = src.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if src.starts_with('/') {
+        format!("{ROOKIE_SOURCE}{src}")
+    } else {
+        format!("{ROOKIE_SOURCE}/{src}")
+    }
+}
+
+fn format_debut_date(debut: NaiveDate, today: NaiveDate) -> String {
+    if debut.year() == today.year() {
+        debut.format("%m-%d").to_string()
+    } else {
+        debut.format("%Y-%m-%d").to_string()
+    }
+}
+
+pub fn parse_recent_debuts(html: &str, today: NaiveDate) -> Vec<RookieEntry> {
     let doc = Html::parse_document(html);
     let card_sel = selector("#recent + .grid-actress a.acard[href^=\"/actress/\"]");
-    let mut results: Vec<(String, (NaiveDate, ActorSearchResult))> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut results: Vec<(NaiveDate, RookieEntry)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for card in doc.select(&card_sel) {
         let Some(name_tag) = card.select(&selector(".nm")).next() else {
             continue;
@@ -52,29 +101,29 @@ pub fn parse_recent_debuts(html: &str, today: NaiveDate) -> Vec<ActorSearchResul
             }
         }
         if debut <= today {
-            let href = card.attr("href").unwrap_or("").to_string();
-            if !href.is_empty() && !index.contains_key(&href) {
-                let idx = results.len();
-                index.insert(href.clone(), idx);
+            let href = card.attr("href").unwrap_or("").trim().to_string();
+            if !href.is_empty() && seen.insert(href.clone()) {
+                let works_count = WORKS_COUNT_RE
+                    .captures(date_text.trim())
+                    .and_then(|works| works[1].parse::<i64>().ok());
                 results.push((
-                    href.clone(),
-                    (
-                        debut,
-                        ActorSearchResult {
-                            name,
-                            url: format!("{ROOKIE_SOURCE}{href}"),
-                            avatar: String::new(),
-                        },
-                    ),
+                    debut,
+                    RookieEntry {
+                        name,
+                        url: format!("{ROOKIE_SOURCE}{href}"),
+                        avatar: parse_avatar_url(&card),
+                        debut: format_debut_date(debut, today),
+                        works_count,
+                    },
                 ));
             }
         }
     }
-    results.sort_by_key(|a| std::cmp::Reverse(a.1.0));
-    results.into_iter().map(|(_, (_, star))| star).collect()
+    results.sort_by_key(|(debut, _)| std::cmp::Reverse(*debut));
+    results.into_iter().map(|(_, entry)| entry).collect()
 }
 
-pub async fn fetch_recent_debuts(http: &HttpClient) -> Vec<ActorSearchResult> {
+pub async fn fetch_recent_debuts(http: &HttpClient) -> Vec<RookieEntry> {
     let url = format!("{ROOKIE_SOURCE}/new-actress/");
     let resp = match http.get_raw(&url, &[], Some(Duration::from_secs(12))).await {
         Ok(resp) => resp,
@@ -139,12 +188,9 @@ impl RankService {
         &self.rank_cache
     }
 
-    pub async fn get_recent_debut_actresses(&self) -> Vec<ActorSearchResult> {
+    pub async fn get_recent_debut_actresses(&self) -> Vec<RookieEntry> {
         let cache_key = ("rookie",);
-        if let Some(cached) = self
-            .rank_cache
-            .get_as::<_, Vec<ActorSearchResult>>(&cache_key)
-        {
+        if let Some(cached) = self.rank_cache.get_as::<_, Vec<RookieEntry>>(&cache_key) {
             return cached;
         }
         let Some(http) = &self.rookie_http else {
@@ -332,9 +378,65 @@ mod tests {
           <a class="acard" href="/actress/c"><span class="nm">Future</span><span class="sub">12月31日</span></a>
         </div>"#;
         let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
-        let stars = parse_recent_debuts(html, today);
-        let names: Vec<&str> = stars.iter().map(|s| s.name.as_str()).collect();
+        let entries = parse_recent_debuts(html, today);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["Future", "Actress B"]);
-        assert_eq!(stars[0].url, "https://joyu-data.com/actress/c");
+        assert_eq!(entries[0].url, "https://joyu-data.com/actress/c");
+        // 12月31日 is more than 180 days ahead on 1月5日, so it rolls back a year.
+        assert_eq!(entries[0].debut, "2025-12-31");
+        assert_eq!(entries[1].debut, "2025-12-25");
+        assert_eq!(entries[0].works_count, None);
+        assert_eq!(entries[0].avatar, "");
+    }
+
+    #[test]
+    fn parse_recent_debuts_reads_avatar_debut_and_works() {
+        let html = r#"
+        <div id="recent"></div>
+        <div class="grid-actress">
+          <a class="acard" href="/actress/100/"><span class="ph"><span>あ</span><img src="/uploads/actress/100.jpg"></span><span class="nm">Actress A</span><span class="sub">12月30日(水)デビュー・0本</span></a>
+          <a class="acard" href="/actress/101/"><span class="ph"><span>い</span><img src="https://cdn.example.com/101.jpg"></span><span class="nm">Actress B</span><span class="sub">1月3日(金)デビュー・2本</span></a>
+          <a class="acard" href="/actress/102/"><span class="ph"><span>う</span></span><span class="nm">Actress C</span><span class="sub">12月28日(日)デビュー</span></a>
+          <a class="acard" href="/actress/103/"><span class="nm">Future</span><span class="sub">3月10日(月)デビュー・1本</span></a>
+        </div>"#;
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let entries = parse_recent_debuts(html, today);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        // Sorted by real debut date descending: B (01-03), A (2025-12-30), C (2025-12-28).
+        assert_eq!(names, vec!["Actress B", "Actress A", "Actress C"]);
+
+        let b = &entries[0];
+        assert_eq!(b.debut, "01-03");
+        assert_eq!(b.works_count, Some(2));
+        assert_eq!(b.avatar, "https://cdn.example.com/101.jpg");
+        assert_eq!(b.url, "https://joyu-data.com/actress/101/");
+
+        let a = &entries[1];
+        assert_eq!(a.debut, "2025-12-30");
+        assert_eq!(a.works_count, Some(0));
+        assert_eq!(a.avatar, "https://joyu-data.com/uploads/actress/100.jpg");
+
+        let c = &entries[2];
+        assert_eq!(c.debut, "2025-12-28");
+        assert_eq!(c.works_count, None);
+        assert_eq!(c.avatar, "");
+    }
+
+    #[test]
+    fn parse_recent_debuts_handles_avatar_variants_and_dedupes() {
+        let html = r#"
+        <div id="recent"></div>
+        <div class="grid-actress">
+          <a class="acard" href="/actress/200/"><span class="ph"><img data-src="//cdn.example.com/200.jpg"></span><span class="nm">Proto</span><span class="sub">1月2日(金)デビュー・1本</span></a>
+          <a class="acard" href="/actress/200/"><span class="ph"><img src="/dup.jpg"></span><span class="nm">Dup</span><span class="sub">1月2日(金)デビュー・9本</span></a>
+          <a class="acard" href="/actress/201/"><span class="ph"><img data-src="/uploads/201.jpg"></span><span class="nm">Relative</span><span class="sub">1月1日(木)デビュー・12本</span></a>
+        </div>"#;
+        let today = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let entries = parse_recent_debuts(html, today);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Proto", "Relative"]);
+        assert_eq!(entries[0].avatar, "https://cdn.example.com/200.jpg");
+        assert_eq!(entries[1].avatar, "https://joyu-data.com/uploads/201.jpg");
+        assert_eq!(entries[1].works_count, Some(12));
     }
 }

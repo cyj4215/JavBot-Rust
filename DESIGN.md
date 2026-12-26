@@ -1,0 +1,173 @@
+---
+name: JavBot
+description: Telegram-native private index for actress profiles, works, magnets, favorites and new-work push.
+version: 3 (2026-12-26)
+colors:
+  client-theme: "owned by the Telegram client bubble and keyboard chrome, not authored here"
+  button-primary: "InlineKeyboardButton.style = primary (Bot API 9.4)"
+  button-success: "InlineKeyboardButton.style = success"
+  button-danger: "InlineKeyboardButton.style = danger"
+typography:
+  card-title:
+    role: "first block of every card"
+    rich: "<h3> — rich_title()"
+    photoCaption: "<b> — caption_title()"
+    fontFamily: "Telegram client sans"
+    fontWeight: 700
+  section-heading:
+    rich: "<h4> — rich_heading()"
+  body:
+    rich: "<p> — rich_para()"
+    photoCaption: "basic HTML text"
+  footer:
+    rich: "<footer> — rich_footer()"
+    fontFamily: "Telegram client sans"
+    weight: 400
+  identifier:
+    rich: "<code>"
+    note: "work IDs, commands, magnet strings only"
+spacing:
+  block: "blank line between blocks; no horizontal rules"
+  meta: " · (middle dot)"
+  index: "01, 02, 03 — flush left, two spaces after"
+components:
+  rich-card:
+    tags: "h3 → p → h4/p → footer"
+    keyboard: "inline keyboard below"
+  photo-caption-card:
+    tags: "b → i / text → footer as italic last line"
+    keyboard: "inline keyboard below"
+  primary-action:
+    style: "primary — at most one per screen"
+  success-action:
+    style: "success — positive action or active state"
+  danger-action:
+    style: "danger — removal/irreversible, own row"
+  disabled-action:
+    style: "disabled: {} — current selection, no callback_data/url"
+  nav-action:
+    style: "default (no colour)"
+  numbered-entry:
+    index: "01"
+  meter-table:
+    rich: "<table bordered striped> — 2 columns"
+---
+
+# Design System: JavBot — Telegram 原生卡片（v3，2026-12-26）
+
+## Overview
+
+**本轮（v3）把对话界面从「录像店货架」的 `〔 标签 〕` 卡片头改成 Telegram 2026 年 bot 的惯用形态：标题先行、正文分层、小字进 footer、按钮带语义色、长内容折叠、等待有 typing 反馈。** 设计依据与完整调研见 [`docs/ui-redesign-v3.md`](docs/ui-redesign-v3.md)（Bot API 10.5，2026-11-22 版本）。
+
+Telegram 客户端负责气泡、字体、颜色与键盘外观；这里定义的只是「哪张卡怎么排、用什么标签、按钮什么颜色」。旧「录像店货架」视觉语言（`〔 标签 〕` 货架标签、`shelf_tag`、`card_header`）不再用于任何用户输出。
+
+**Key Characteristics:**
+- **标题先行**：每张卡片第一块就是标题。文字卡用 `<h3>`，照片 caption 用 `<b>`。不再有 `〔 标签 〕` 货架标签。
+- **三层结构**：标题 → 导语/内容 → footer 小字，动作交给 inline keyboard。
+- **一屏一卡、原地编辑**：`ActivityManager` 按会话原地 `editMessageRichText` / `editMessageCaption`，失败才发新删旧。
+- **无装饰 emoji**：不为用户数据或界面加 emoji；`01`/`02` 编号条目保留（榜单、汇总、历史、系列依赖它）。
+- **所有外部数据先转义**：拼入 HTML 的用户/外部数据先 `escape_html`，属性先 `escape_html_attr`；helper 本身不加转义。
+
+## 两种渲染模式
+
+| 模式 | 用于 | 允许标签 | 发送方式 | 上限 |
+|---|---|---|---|---|
+| **Rich HTML** | 纯文字卡片：主菜单、发现、收藏、搜索输入页、磁力引导、帮助、设置、统计、历史、系列订阅/发现、榜单文字页、磁力列表、每日汇总、3 日报告、管理健康页、加载/失败/空/过期状态卡 | 必须显式块标签：`<h3>/<h4>/<p>/<footer>/<blockquote>/<details><summary>/<table bordered striped>/<ul>/<ol>`，行内 `<b>/<i>/<code>/<a>/<br>` 等 | `sendRichMessage`；编辑走 `editMessageText` + `rich_message`（`skip_entity_detection: true`） | 正文 ≤4096 字符（保持内部上限逻辑） |
+| **普通 HTML（照片 caption）** | 带图卡片：资料卡、作品页、作品详情、收藏卡、即时推送、榜单头像 caption；以及照片失败 / caption 超长时的文本回退 | `<b> <i> <u> <s> <code> <pre> <a> <blockquote>` | `sendPhoto` / `editMessageCaption` / `sendMessage`（`parse_mode: HTML`） | ≤1024 字符（超限回退文本） |
+
+富文本里**裸换行会被当空白处理**，所以块与块之间必须用块标签，行内换行用 `<br>`/`<p>`；不要把富文本块塞进被 photo 和 text 共用的字符串。发送失败时 `send_card` / `ActivityManager` 用 `rich_to_basic_html` 把富文本降级为普通 HTML 再 `sendMessage`（不丢消息）。
+
+## 卡片结构
+
+1. **标题**：`rich_title(text)` → `<h3>`；照片 caption 用 `caption_title(text)` → `<b>`。
+2. **导语**：一句说明或提示，`rich_para(&format!("<i>{hint}</i>"))`。
+3. **内容**：事实、条目、表格；分节用 `rich_heading` → `<h4>` 或每节独立 `<p>`。
+4. **footer**：来源、时间、页码、补充提示放 `rich_footer`（`<footer>`）；每卡最多一块，放最后。
+5. **动作键盘**：动作全部放 inline keyboard；正文 `<code>` 只用于番号、命令、磁力串。
+6. **长内容折叠**：帮助命令分组用 `rich_details(summary, body, open)`；查询组（`query`）默认展开，其余收起。
+7. **统计**：`rich_table(&[(名称, 数值), ...])` 渲染 `<table bordered striped>` 两列。
+8. **编号条目**：保留 `01`/`02` 索引（`<b>01</b>  <b>名称</b>`），不要改成项目符号。
+9. **状态卡**（加载、失败、空、过期）：`<h3>` 标题 + 一句原因/状态 + 可行动按钮（重试 / 返回 / 主菜单），不用标签行。
+
+## 按钮语义
+
+`InlineKeyboardButton` 支持 `style: Option<String>`（`primary` / `success` / `danger`）与 `disabled: Option<DisabledButton>`（序列化为 `{}`），省略时不序列化；`disabled` 按钮没有 `callback_data` / `url`（`InlineKeyboardButton::disabled(text)`）。
+
+- **primary**：本屏唯一的主行动，每屏最多 1 个（主菜单 `搜索女优`、磁力引导 `搜索女优`、资料卡 `最新作品`、作品页 `磁力`、作品详情 `磁力 番号`）。
+- **success**：正向动作（收藏、订阅）或当前激活状态（设置页当前语言/推送模式用 `disabled + success`）。
+- **danger**：移除/不可逆动作（收藏卡 `取消收藏`、设置页未选中的 `关闭推送`、已订阅的取消订阅）；单独成行（收藏卡单独末行）。
+- **disabled**：仅用于「当前选中项」与不可点击状态；不带 `callback_data`/`url`。
+- **导航**：返回、主菜单、翻页、排序、设置、帮助、跨榜等默认不加颜色。
+- 键盘仍是两列网格为主，`←`/`→` 表示翻页，返回/主菜单同行；主菜单固定 2×2：搜索女优（primary）/ 发现 / 收藏 / 设置。
+
+## 交互反馈
+
+- 回调立即 `answerCallbackQuery`（既有 toast 文案不变）。
+- 长耗时网络操作开始前 `send_chat_action(chat_id, "typing")`（best-effort，失败仅 debug）：女优搜索、作品加载、作品详情、磁力搜索、热门榜/新人榜、收藏新作、系列发现。
+- 启动时按三语设置 `setMyShortDescription` / `setMyDescription`（`bot_short_description` ≤120、`bot_description` ≤512，并设置默认语言回退值）。
+- 语言/推送切换原地刷新设置页；旧 `✓ ` 前缀已删除，由 `disabled + success` 承担。
+
+## `formatters::ui` helper（v3）
+
+```rust
+pub fn rich_title(text: &str) -> String               // "<h3>{text}</h3>"
+pub fn rich_heading(text: &str) -> String             // "<h4>{text}</h4>"
+pub fn rich_para(text: &str) -> String                // "<p>{text}</p>"
+pub fn rich_footer(text: &str) -> String              // "<footer>{text}</footer>"
+pub fn rich_quote(text: &str) -> String               // "<blockquote>{text}</blockquote>"
+pub fn rich_details(summary: &str, body: &str, open: bool) -> String
+pub fn rich_table(rows: &[(String, String)]) -> String // 2 列 <table bordered striped>
+pub fn caption_title(text: &str) -> String            // "<b>{text}</b>"
+pub fn nl2br_paras(text: &str) -> String               // 空行→<p>，单换行→<br>，保留行内标签
+pub fn rich_to_basic_html(html: &str) -> String        // 降级：h3/h4→b，p/br→换行，footer→i，
+                                                       // details→summary+正文，table→“单元 · 单元”行，
+                                                       // hr 删除，基础行内标签保留
+```
+
+- 这些函数**不加转义**；调用方延续 `escape_html` 先在、helper 在后的顺序。
+- `shelf_tag` / `card_header` 仍保留在 `formatters/ui.rs` 中但**已不再用于任何用户输出**（标注弃用，任务 4 不强制删除）；新代码不要调用。
+- 保留 `join_blocks`（块之间空行连接）、`join_meta`（` · ` 连接元数据）、`truncate_chars`（字符边界截断）。
+
+## 兼容契约提示
+
+以下契约不因视觉改写而变化，改动界面后必须保持并跑对应测试：
+
+- 回调 token 格式（`prefix:8hexkey:16hex HMAC:unix_ts`）与 `favnow`/`unfavnow` 单次消费；
+- `nav:` 明文白名单（`src,page,sort,limit`）与 `hub:` 无敏感数据快捷入口；
+- 2×2 主菜单四入口与命令集合（`/search` `/magnet` `/m` 仍解析为引导卡）；
+- 三份 locale key 集合一致（当前 391 键，新增 `bot_short_description`/`bot_description`），文案变更只改值不删 key；
+- 推送 / 每日汇总 / 3 日收藏报告的逻辑与字段上限不变；
+- 消息正文 ≤4096、照片 caption ≤1024，超限收藏卡回退文本；
+- 所有外部数据先 `escape_html` / `escape_html_attr`。
+
+## Do's and Don'ts
+
+### Do
+- **Do** 每张文字卡第一块用 `rich_title`（`<h3>`）起标题；照片 caption 第一行用 `caption_title`（`<b>`）。
+- **Do** 导语/提示用 `<i>`，来源/时间/页码放 footer，指标用 2 列表格，帮助分组用 `<details>`。
+- **Do** 保留 `01`/`02` 编号条目与 ` · ` 元数据分隔；同一张卡最多一块 footer。
+- **Do** 每屏最多一个 `primary`；正向动作 `success`；移除类 `danger` 单独成行；当前选中项 `disabled + success`；导航默认无色。
+- **Do** 长耗时网络操作前 `send_chat_action("typing")`，回调立即 answer。
+- **Do** 复用现有 locale key；新提示同步补三种语言并进 `services/i18n.rs` 的必需 key 测试。
+- **Do** 拼入 HTML 的用户/外部数据先转义；富文本块别嵌套（`rich_views_never_nest_paragraph_blocks_in_any_locale` 会抓）。
+- **Do** 照片卡片文字回退走普通 HTML 文本会话，不要把 rich 块塞进共用字符串。
+- **Do** 对外部数据不做装饰 emoji；图标一律不用，颜色让头像/封面承担。
+- **Do** 保留主菜单 2×2、磁力入口在作品卡片/推送、社媒直接写在资料与收藏卡正文、榜单头像卡、推送/汇总/报告逻辑。
+
+### Don't
+- **Don't** 再用 `〔 标签 〕` / `shelf_tag` / `card_header` 作为卡片头；标题就是标题。
+- **Don't** 在富文本里用裸 `\n` 分行或塞进 `<h3>`/`<p>` 之外的裸文本块。
+- **Don't** 给画面加自定义字体、颜色或 CSS 效果；按钮颜色只用 `style` 的三个合法值与 `disabled`。
+- **Don't** 每行按钮都上色，或让 danger 按钮和别的按钮挤在同一行。
+- **Don't** 在照片 caption 里写 `<h3>`/`<p>`/`<footer>`/`<table>` 等富文本块标签；caption 只支持普通 HTML。
+- **Don't** 让列表/帮助/报告在状态不明时死路一条：给重试、返回或主菜单。
+- **Don't** 在每日汇总/3 日报告里贴原始磁力串；用 `磁力 番号` 按钮，原始磁力留给即时通知。
+- **Don't** 把社媒和个人事实只藏进链接按钮；写进正文。
+- **Don't** 在菜单/帮助/命令目录里重新宣传独立磁力搜索。
+- **Don't** 改回调 token/nav/hub 载荷、命令集合、2×2 主菜单或推送/汇总/报告语义。
+
+## 参考
+
+- [`docs/ui-redesign-v3.md`](docs/ui-redesign-v3.md)：设计依据、Bot API 9.4/10.1/10.3/10.5 调研结论、各界面标题与结构、验收项、任务切分。
+- Telegram Bot API：`https://core.telegram.org/bots/api`、`/bots/api-changelog`（2026-12-26 抓取，当前 10.5，2026-11-22）。
+- [`docs/parity.md`](docs/parity.md)：v3 改动后的验证记录与兼容性未变项。

@@ -12,9 +12,9 @@ use crate::services::magnet::{MagnetLookup, MagnetSearch, MagnetSourceFuture, co
 use crate::services::name_match::NameMatchService;
 use crate::services::resolver::ProfileResolver;
 use crate::services::sources::javbus::JavBusClient;
-use crate::services::sources::javdb::JavDbScraper;
+use crate::services::sources::javdb::{JavDbScraper, SeriesOption};
 use crate::services::sources::missav::MissavService;
-use crate::services::sources::rank::RankService;
+use crate::services::sources::rank::{RankService, RookieEntry};
 use crate::services::sources::wiki::WikiService;
 use crate::util::text::normalize_name;
 use parking_lot::Mutex as ParkingMutex;
@@ -84,6 +84,13 @@ fn parse_suggestions(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Series ids stored with the `javdb:` prefix are resolved against JavDb's
+/// public series pages; every other id keeps the legacy JavBus path.
+fn javdb_series_id(series_id: &str) -> Option<&str> {
+    let id = series_id.trim().strip_prefix("javdb:")?.trim();
+    if id.is_empty() { None } else { Some(id) }
 }
 
 /// Facade coordinating all data-source services.
@@ -302,7 +309,27 @@ impl ActressService {
     }
 
     pub async fn get_series_latest_ids(&self, series_id: &str, max_ids: usize) -> Vec<String> {
-        self.javbus.get_series_latest_ids(series_id, max_ids).await
+        if let Some(id) = javdb_series_id(series_id) {
+            self.javdb_scraper.get_series_latest_ids(id, max_ids).await
+        } else {
+            self.javbus.get_series_latest_ids(series_id, max_ids).await
+        }
+    }
+
+    pub async fn get_series_directory(&self, page: i64, limit: usize) -> Vec<SeriesOption> {
+        self.javdb_scraper.get_series_directory(page, limit).await
+    }
+
+    /// Like [`Self::get_series_directory`], but distinguishes a failed fetch
+    /// (`None`) from a directory page without valid entries (`Some(vec![])`).
+    pub async fn get_series_directory_checked(
+        &self,
+        page: i64,
+        limit: usize,
+    ) -> Option<Vec<SeriesOption>> {
+        self.javdb_scraper
+            .get_series_directory_checked(page, limit)
+            .await
     }
 
     pub async fn get_av_magnets_async(&self, av_id: &str, limit: usize) -> MagnetLookup {
@@ -748,7 +775,24 @@ impl ActressService {
             .await
     }
 
-    pub async fn get_recent_debut_actresses(&self) -> Vec<ActorSearchResult> {
+    pub fn get_rank_cache(&self, limit: usize, page: i64) -> Vec<ActorSearchResult> {
+        let key = ("rank", limit as i64, page);
+        self.rank_cache
+            .get_as::<_, Vec<ActorSearchResult>>(&key)
+            .unwrap_or_default()
+    }
+
+    /// Shared rank cache (hot ranking pages, rookie list, cached fallbacks).
+    pub fn rank_cache(&self) -> &Arc<TtlCache> {
+        &self.rank_cache
+    }
+
+    /// Shared magnet lookup cache keyed by `(av_id, limit, uncensored)`.
+    pub fn magnet_cache(&self) -> &Arc<TtlCache> {
+        &self.magnet_cache
+    }
+
+    pub async fn get_recent_debut_actresses(&self) -> Vec<RookieEntry> {
         self.rank_svc.get_recent_debut_actresses().await
     }
 
@@ -788,5 +832,21 @@ impl ActressService {
             ("magnet_stale", self.magnet_last_good.stats()),
             ("resolution", self.resolution_cache.stats()),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn javdb_series_prefix_routes_only_prefixed_ids() {
+        assert_eq!(javdb_series_id("javdb:rY2v"), Some("rY2v"));
+        assert_eq!(javdb_series_id(" javdb:9xwV "), Some("9xwV"));
+        assert_eq!(javdb_series_id("javdb:"), None);
+        assert_eq!(javdb_series_id("javdb:  "), None);
+        assert_eq!(javdb_series_id("S1"), None);
+        assert_eq!(javdb_series_id("1234"), None);
+        assert_eq!(javdb_series_id(""), None);
     }
 }

@@ -261,16 +261,22 @@ pub fn format_profile_detail(
     let mut blocks: Vec<String> = Vec::new();
     for (section_key, section_lines) in sections {
         if !section_lines.is_empty() {
-            blocks.push(section(&t(section_key, &[]), section_lines));
+            let rendered = if section_key == "ui_section_bio" {
+                section_lines
+                    .iter()
+                    .map(|line| format!("<blockquote>{line}</blockquote>"))
+                    .collect::<Vec<_>>()
+            } else {
+                section_lines.clone()
+            };
+            blocks.push(section(&t(section_key, &[]), &rendered));
         }
     }
     if blocks.is_empty() {
         return None;
     }
 
-    let mut all_blocks = vec![format!("<b>{}</b>", t("detail_title", &[]))];
-    all_blocks.extend(blocks);
-    Some(join_blocks(&all_blocks))
+    Some(join_blocks(&blocks))
 }
 
 #[cfg(test)]
@@ -327,24 +333,23 @@ mod tests {
     #[test]
     fn format_all_fields() {
         static TRANSLATIONS: &[(&str, &str)] = &[
-            ("detail_title", "📋 详细资料"),
-            ("detail_age", "🎂 年龄：{} 岁（{}）"),
-            ("detail_birthplace", "📍 出生地：{}"),
-            ("detail_blood_type", "🩸 血型：{}"),
-            ("detail_debut", "🎬 出道：{}"),
-            ("detail_status", "📌 职业状态：{}"),
+            ("detail_age", "<b>年龄</b>  {} 岁 · {}"),
+            ("detail_birthplace", "<b>出生地</b>  {}"),
+            ("detail_blood_type", "<b>血型</b>  {}"),
+            ("detail_debut", "<b>出道</b>  {}"),
+            ("detail_status", "<b>状态</b>  {}"),
             ("detail_status_retired", "已引退"),
-            ("detail_aliases", "🔖 其他名字：{}"),
-            ("detail_work_stats", "📊 作品统计：共 {} 部，最新作品 {}"),
-            ("detail_work_count_only", "📊 作品统计：共 {} 部"),
-            ("detail_work_latest_only", "📊 作品统计：最新作品 {}"),
-            ("ui_section_bio", "个人简介"),
+            ("detail_aliases", "<b>其他名字</b>  {}"),
+            ("detail_work_stats", "<b>作品</b>  共 {} 部 · 最新 {}"),
+            ("detail_work_count_only", "<b>作品</b>  共 {} 部"),
+            ("detail_work_latest_only", "<b>作品</b>  最新 {}"),
+            ("ui_section_bio", "简介"),
             ("ui_section_basic", "基本资料"),
-            ("ui_section_body", "身体数据"),
-            ("ui_section_career", "职业信息"),
-            ("ui_section_works", "作品数据"),
-            ("ui_section_extra", "其他档案"),
-            ("ui_section_aliases", "其他名字"),
+            ("ui_section_body", "身材"),
+            ("ui_section_career", "职业"),
+            ("ui_section_works", "作品"),
+            ("ui_section_extra", "更多"),
+            ("ui_section_aliases", "别名"),
         ];
         let t = tf(TRANSLATIONS);
         let profile = ActressProfile {
@@ -372,22 +377,22 @@ mod tests {
         let text =
             format_profile_detail(&profile, &t, NaiveDate::from_ymd_opt(2026, 8, 20).unwrap())
                 .expect("detail text");
-        assert!(text.starts_with("<b>📋 详细资料</b>\n\n"));
-        assert!(text.contains("🎂 年龄：33 岁（1993-08-19）"));
-        assert!(text.contains("📍 出生地：东京都"));
-        assert!(text.contains("🩸 血型：A型"));
-        assert!(text.contains("🎬 出道：2015年"));
-        assert!(text.contains("📌 职业状态：已引退"));
-        assert!(text.contains("🔖 其他名字：Yua Mikami / 三上悠亜"));
-        assert!(text.contains("📊 作品统计：共 126 部，最新作品 2024-06-15"));
+        assert!(text.starts_with("<b>基本资料</b>\n<b>年龄</b>  33 岁 · 1993-08-19"));
+        assert!(!text.contains("详细资料"));
+        assert!(text.contains("<b>出生地</b>  东京都"));
+        assert!(text.contains("<b>血型</b>  A型"));
+        assert!(text.contains("<b>出道</b>  2015年"));
+        assert!(text.contains("<b>状态</b>  已引退"));
+        assert!(text.contains("<b>其他名字</b>  Yua Mikami / 三上悠亜"));
+        assert!(text.contains("<b>作品</b>  共 126 部 · 最新 2024-06-15"));
     }
 
     #[test]
     fn latest_only_and_count_only() {
         let t = |key: &str, args: &[&str]| {
             let value = match key {
-                "detail_work_latest_only" => "📊 作品统计：最新作品 {}",
-                "detail_work_count_only" => "📊 作品统计：共 {} 部",
+                "detail_work_latest_only" => "<b>作品</b>  最新 {}",
+                "detail_work_count_only" => "<b>作品</b>  共 {} 部",
                 other => other,
             };
             let mut out = value.to_string();
@@ -409,7 +414,7 @@ mod tests {
         };
         let text =
             format_profile_detail(&only_date, &t, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
-        assert!(text.unwrap().contains("📊 作品统计：最新作品 2024-06-15"));
+        assert!(text.unwrap().contains("<b>作品</b>  最新 2024-06-15"));
         let count_only = ActressProfile {
             found: true,
             work_count: Some(126),
@@ -420,7 +425,7 @@ mod tests {
             &t,
             NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
         );
-        assert!(text.unwrap().contains("📊 作品统计：共 126 部"));
+        assert!(text.unwrap().contains("<b>作品</b>  共 126 部"));
         let empty = ActressProfile {
             found: true,
             ..Default::default()
@@ -440,9 +445,9 @@ mod tests {
     fn escapes_html_and_falls_back_for_debut() {
         let t = |key: &str, args: &[&str]| {
             let template = match key {
-                "detail_birthplace" => "📍 出生地：{}",
-                "detail_debut" => "🎬 出道：{}",
-                "detail_active_years" => "📅 活跃：{}",
+                "detail_birthplace" => "<b>出生地</b>  {}",
+                "detail_debut" => "<b>出道</b>  {}",
+                "detail_active_years" => "<b>活跃</b>  {}",
                 other => other,
             };
             let mut out = template.to_string();
@@ -466,6 +471,6 @@ mod tests {
             format_profile_detail(&profile, &t, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap())
                 .unwrap();
         assert!(text.contains("&lt;b&gt;东京&lt;/b&gt;"));
-        assert!(text.contains("🎬 出道：2015年"));
+        assert!(text.contains("<b>出道</b>  2015年"));
     }
 }

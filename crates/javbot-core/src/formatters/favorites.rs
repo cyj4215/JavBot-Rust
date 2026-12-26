@@ -1,6 +1,7 @@
 use crate::callback::CallbackStore;
-use crate::formatters::ui::{DIVIDER, TranslateFn};
-use crate::models::FavoriteEntry;
+use crate::formatters::profile::{render_link_entries, render_socials_inline};
+use crate::formatters::ui::{TranslateFn, join_meta};
+use crate::models::{FavoriteEntry, SocialLink};
 use crate::telegram::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 use crate::util::html::escape_html;
 use crate::util::{nav, timefmt};
@@ -11,8 +12,17 @@ use std::collections::HashMap;
 
 const NEW_WORK_BADGE_DAYS: i64 = 14;
 const ALIAS_MAX: usize = 40;
+const PERSONAL_FIELD_MAX: usize = 60;
 const DATE_FORMATS: [&str; 3] = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"];
 const SORT_CYCLE: [&str; 3] = ["date", "name", "recent"];
+/// Telegram photo captions allow 1024 characters; keep one character of margin and
+/// render longer favorite cards as text messages instead.
+pub const FAV_CARD_CAPTION_LIMIT: usize = 1024;
+
+/// Whether a favorite card fits a photo caption (longer cards fall back to text).
+pub fn favorite_card_caption_fits(caption: &str) -> bool {
+    caption.chars().count() < FAV_CARD_CAPTION_LIMIT
+}
 
 static CJK_DATE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日").expect("valid CJK date regex")
@@ -38,7 +48,11 @@ pub struct FavCardInfo {
     pub latest_work_id: String,
     pub latest_work_title: String,
     pub latest_work_date: String,
-    pub links: Vec<(String, String)>,
+    pub nickname: String,
+    pub agency: String,
+    pub hobby: String,
+    pub socials: Vec<SocialLink>,
+    pub related_links: Vec<(String, String)>,
 }
 
 pub fn sort_favorites(
@@ -153,8 +167,8 @@ fn birth_segment(birth_date: &str) -> String {
         return String::new();
     }
     match parse_date(text) {
-        Some(parsed) => format!("🎂 {}", parsed.format("%Y-%m-%d")),
-        None => format!("🎂 {}", escape_html(text)),
+        Some(parsed) => parsed.format("%Y-%m-%d").to_string(),
+        None => escape_html(text),
     }
 }
 
@@ -198,11 +212,14 @@ fn latest_work_segment(info: &FavCardInfo, t: TranslateFn<'_>) -> String {
     }
     let short_date = if !info.latest_work_date.is_empty() && info.latest_work_date != "未知" {
         if info.latest_work_date.chars().count() >= 10 {
-            info.latest_work_date
-                .chars()
-                .skip(5)
-                .take(5)
-                .collect::<String>()
+            escape_html(
+                &info
+                    .latest_work_date
+                    .chars()
+                    .skip(5)
+                    .take(5)
+                    .collect::<String>(),
+            )
         } else {
             String::new()
         }
@@ -232,44 +249,90 @@ pub fn render_favorite_card(
     let created = timefmt::fmt_date(fav.created_at.as_deref());
     let last_query = timefmt::fmt_date(last_query_map.get(&fav.actress_name).map(|s| s.as_str()));
 
-    let mut lines = vec![
-        format!(
-            "👩 <b>{}</b>  <i>{}</i>",
-            name,
-            t("fav_position", &[&position.to_string(), &total.to_string()],)
-        ),
-        DIVIDER.to_string(),
-    ];
+    // Title-first: the escaped name leads, with the position in italics.
+    let position_label = t("fav_position", &[&position.to_string(), &total.to_string()]);
+    let mut lines = vec![if position_label.is_empty() {
+        format!("<b>{name}</b>")
+    } else {
+        format!("<b>{name}</b>  <i>{}</i>", escape_html(&position_label))
+    }];
 
+    let mut badges: Vec<String> = Vec::new();
     if is_birthday_today(&info.birth_date, today) {
-        lines.push(t("fav_card_badge_birthday", &[]));
+        badges.push(escape_html(&t("fav_card_badge_birthday", &[])));
     }
     if let Some(days) = days_since(&info.latest_work_date, today)
         && (0..=NEW_WORK_BADGE_DAYS).contains(&days)
     {
-        lines.push(t("fav_card_badge_new_work", &[&days.to_string()]));
+        badges.push(escape_html(&t(
+            "fav_card_badge_new_work",
+            &[&days.to_string()],
+        )));
+    }
+    if !badges.is_empty() {
+        lines.push(format!("<i>{}</i>", badges.join(" · ")));
     }
 
     let alias = primary_alias(&fav.actress_name, &info.aliases);
     if !alias.is_empty() {
-        lines.push(format!("✨ {}", escape_html(&alias)));
+        lines.push(format!("<i>{}</i>", escape_html(&alias)));
+    }
+
+    let personal = join_meta(&[
+        if !info.nickname.trim().is_empty() {
+            t(
+                "detail_nickname",
+                &[&escape_html(&trim_text(&info.nickname, PERSONAL_FIELD_MAX))],
+            )
+        } else {
+            String::new()
+        },
+        if !info.agency.trim().is_empty() {
+            t(
+                "detail_agency",
+                &[&escape_html(&trim_text(&info.agency, PERSONAL_FIELD_MAX))],
+            )
+        } else {
+            String::new()
+        },
+        if !info.hobby.trim().is_empty() {
+            t(
+                "detail_hobby",
+                &[&escape_html(&trim_text(&info.hobby, PERSONAL_FIELD_MAX))],
+            )
+        } else {
+            String::new()
+        },
+    ]);
+    if !personal.is_empty() {
+        lines.push(personal);
     }
 
     let age = age_on(&info.birth_date, today);
-    let vitals = segments(&[
-        birth_segment(&info.birth_date),
-        match age {
-            Some(age) => t("fav_card_age", &[&age.to_string()]),
-            None => String::new(),
-        },
-        height_segment(&info.height),
+    let birth = if info.birth_date.trim().is_empty() {
+        String::new()
+    } else {
+        let mut value = vec![t("profile_birth", &[&birth_segment(&info.birth_date)])];
+        if let Some(age) = age {
+            value.push(t("fav_card_age", &[&age.to_string()]));
+        }
+        value.join(" · ")
+    };
+    let height = if info.height.trim().is_empty() {
+        String::new()
+    } else {
+        t("profile_height", &[&height_segment(&info.height)])
+    };
+    let vitals = join_meta(&[
+        birth,
+        height,
         if !info.cup.is_empty() {
             t("fav_seg_cup", &[&escape_html(&info.cup)])
         } else {
             String::new()
         },
         if !info.birthplace.is_empty() {
-            format!("📍 {}", escape_html(&info.birthplace))
+            t("detail_birthplace", &[&escape_html(&info.birthplace)])
         } else {
             String::new()
         },
@@ -278,17 +341,14 @@ pub fn render_favorite_card(
         lines.push(vitals);
     }
 
-    let body = segments(&[
+    let body = join_meta(&[
         if !info.measurements.is_empty() {
-            format!("📐 {}", escape_html(&info.measurements))
+            t("profile_measurements", &[&escape_html(&info.measurements)])
         } else {
             String::new()
         },
         if !info.blood_type.is_empty() {
-            format!(
-                "🩸 {}",
-                t("fav_seg_blood", &[&escape_html(&info.blood_type)])
-            )
+            t("fav_seg_blood", &[&escape_html(&info.blood_type)])
         } else {
             String::new()
         },
@@ -297,9 +357,9 @@ pub fn render_favorite_card(
         lines.push(body);
     }
 
-    let career = segments(&[
+    let career = join_meta(&[
         if !info.debut.is_empty() {
-            format!("🎬 {}", t("fav_seg_debut", &[&escape_html(&info.debut)]))
+            t("fav_seg_debut", &[&escape_html(&info.debut)])
         } else {
             String::new()
         },
@@ -314,14 +374,25 @@ pub fn render_favorite_card(
     }
 
     let work_count_segment = match info.work_count {
-        Some(count) if count != 0 => {
-            format!("📰 {}", t("fav_card_works_line", &[&count.to_string()]))
-        }
+        Some(count) if count != 0 => t("fav_card_works_line", &[&count.to_string()]),
         _ => String::new(),
     };
-    let works = segments(&[work_count_segment, latest_work_segment(info, t)]);
+    let works = join_meta(&[work_count_segment, latest_work_segment(info, t)]);
     if !works.is_empty() {
         lines.push(works);
+    }
+
+    let related = render_link_entries(&info.related_links, 4);
+    if !related.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("<b>{}</b>", t("ui_section_links", &[])));
+        lines.push(related);
+    }
+    let socials = render_socials_inline(&info.socials);
+    if !socials.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("<b>{}</b>", t("ui_section_socials", &[])));
+        lines.push(socials);
     }
 
     if !created.is_empty() && !last_query.is_empty() {
@@ -332,7 +403,7 @@ pub fn render_favorite_card(
 
     (
         lines.join("\n"),
-        build_keyboard(fav, position, total, sort, info, callback, t),
+        build_keyboard(fav, position, total, sort, callback, t),
     )
 }
 
@@ -341,14 +412,13 @@ fn build_keyboard(
     position: usize,
     total: usize,
     sort: &str,
-    info: &FavCardInfo,
     callback: &CallbackStore,
     t: TranslateFn<'_>,
 ) -> InlineKeyboardMarkup {
     let mut nav_row: Vec<InlineKeyboardButton> = Vec::new();
     if position > 1 {
         nav_row.push(InlineKeyboardButton::callback(
-            "◀️",
+            t("nav_prev", &[]),
             nav::encode_nav(
                 "favlist",
                 &[("page", &(position - 1).to_string()), ("sort", sort)],
@@ -375,7 +445,7 @@ fn build_keyboard(
     ));
     if position < total {
         nav_row.push(InlineKeyboardButton::callback(
-            "▶️",
+            t("nav_next", &[]),
             nav::encode_nav(
                 "favlist",
                 &[("page", &(position + 1).to_string()), ("sort", sort)],
@@ -384,21 +454,19 @@ fn build_keyboard(
     }
     let mut keyboard: Vec<Vec<InlineKeyboardButton>> = vec![nav_row];
 
-    let links: Vec<InlineKeyboardButton> = info
-        .links
-        .iter()
-        .take(3)
-        .filter(|(_, url)| url.starts_with("http"))
-        .map(|(label, url)| InlineKeyboardButton::url(label.clone(), url.clone()))
-        .collect();
-    if !links.is_empty() {
-        keyboard.push(links);
-    }
-
     let next_sort = match SORT_CYCLE.iter().position(|item| *item == sort) {
         Some(index) => SORT_CYCLE[(index + 1) % SORT_CYCLE.len()],
         None => "date",
     };
+    let sort_label = t("sort_label", &[&t(&format!("sort_{sort}"), &[sort])]);
+    keyboard.push(vec![
+        InlineKeyboardButton::callback(
+            sort_label,
+            nav::encode_nav("favlist", &[("page", "1"), ("sort", next_sort)]),
+        ),
+        InlineKeyboardButton::callback(t("nav_menu", &[]), nav::encode_nav("menu", &[])),
+    ]);
+    // Unfavorite is the one destructive action: danger, on its own row.
     keyboard.push(vec![
         InlineKeyboardButton::callback(
             t("fav_card_unfav", &[]),
@@ -406,12 +474,8 @@ fn build_keyboard(
                 "unfavnow",
                 &format!("{}|{}|{}", fav.actress_name, position, sort),
             ),
-        ),
-        InlineKeyboardButton::callback(
-            format!("↕️{}", t(&format!("sort_{sort}"), &[sort])),
-            nav::encode_nav("favlist", &[("page", "1"), ("sort", next_sort)]),
-        ),
-        InlineKeyboardButton::callback(t("nav_menu", &[]), nav::encode_nav("menu", &[])),
+        )
+        .with_style("danger"),
     ]);
     InlineKeyboardMarkup::new(keyboard)
 }
@@ -515,9 +579,24 @@ mod tests {
             work_count: Some(126),
             latest_work_id: "SSIS-999".to_string(),
             latest_work_date: "2026-12-05".to_string(),
-            links: vec![
-                ("X/Twitter".to_string(), "https://x.com/a".to_string()),
-                ("Instagram".to_string(), "https://i.com/a".to_string()),
+            nickname: "ひかり".to_string(),
+            agency: "Test Agency".to_string(),
+            hobby: "映画".to_string(),
+            socials: vec![
+                SocialLink {
+                    label: "X/Twitter".to_string(),
+                    url: "https://x.com/a".to_string(),
+                },
+                SocialLink {
+                    label: "Instagram".to_string(),
+                    url: "https://instagram.com/i".to_string(),
+                },
+                SocialLink {
+                    label: "Blog".to_string(),
+                    url: "https://blog.example/a".to_string(),
+                },
+            ],
+            related_links: vec![
                 ("Wikipedia".to_string(), "https://w.org/a".to_string()),
                 ("Catalog".to_string(), "https://c.com/a".to_string()),
             ],
@@ -536,20 +615,41 @@ mod tests {
             &tf,
         );
         assert!(
-            text.starts_with("👩 <b>青空ひかり</b>  <i>fav_position:1/3</i>\n━━━━━━━━━━━━━━━━")
+            text.starts_with("<b>青空ひかり</b>  <i>fav_position:1/3</i>"),
+            "{text}"
         );
-        assert!(text.contains("fav_card_badge_birthday"));
-        assert!(text.contains("fav_card_badge_new_work:2"));
-        assert!(text.contains("✨ Aozora Hikari"));
         assert!(
-            text.contains("🎂 1999-12-07 · fav_card_age:27 · 153 cm · fav_seg_cup:D · 📍 愛知県")
+            text.contains("<i>fav_card_badge_birthday · fav_card_badge_new_work:2</i>"),
+            "{text}"
         );
-        assert!(text.contains("📐 85 - 58 - 83 cm · 🩸 fav_seg_blood:A"));
-        assert!(text.contains("🎬 fav_seg_debut:2015 · fav_seg_active:2015-2023"));
-        assert!(text.contains("📰 fav_card_works_line:126 · fav_card_latest:SSIS-999 · 12-05"));
+        assert!(!text.contains("〔"), "{text}");
+        assert!(!text.contains("<code>〔"));
+        assert!(text.contains("<i>Aozora Hikari</i>"));
+        assert!(text.contains(
+            "profile_birth:1999-12-07 · fav_card_age:27 · profile_height:153 cm · fav_seg_cup:D · detail_birthplace:愛知県"
+        ));
+        assert!(text.contains("profile_measurements:85 - 58 - 83 cm · fav_seg_blood:A"));
+        assert!(text.contains("fav_seg_debut:2015 · fav_seg_active:2015-2023"));
+        assert!(text.contains("fav_card_works_line:126 · fav_card_latest:SSIS-999 · 12-05"));
         assert!(text.contains("fav_card_added:2026-11-02"));
+        assert!(
+            text.contains("detail_nickname:ひかり · detail_agency:Test Agency · detail_hobby:映画")
+        );
+        assert!(text.contains(
+            "<b>ui_section_links</b>\n<a href=\"https://w.org/a\">Wikipedia</a> · <a href=\"https://c.com/a\">Catalog</a>"
+        ));
+        assert!(text.contains(
+            "<b>ui_section_socials</b>\n<a href=\"https://x.com/a\">X/Twitter · @a</a> · <a href=\"https://instagram.com/i\">Instagram · @i</a> · <a href=\"https://blog.example/a\">Blog · blog.example/a</a>"
+        ));
         assert_eq!(kb.inline_keyboard.len(), 3);
         assert_eq!(kb.inline_keyboard[0].len(), 3);
+        assert!(
+            kb.inline_keyboard
+                .iter()
+                .flatten()
+                .all(|button| button.url.is_none()),
+            "social/link buttons must not exist on favorite cards"
+        );
         assert!(
             kb.inline_keyboard[0][0]
                 .callback_data
@@ -563,15 +663,14 @@ mod tests {
             store.resolve_callback("works", token, false).as_deref(),
             Some("青空ひかり|0|src=nav:page:favlist:page:1:sort:date")
         );
-        let urls: Vec<&str> = kb.inline_keyboard[1]
-            .iter()
-            .map(|b| b.url.as_deref().unwrap())
-            .collect();
+        let tools = &kb.inline_keyboard[1];
         assert_eq!(
-            urls,
-            vec!["https://x.com/a", "https://i.com/a", "https://w.org/a"]
+            tools[0].callback_data.as_deref(),
+            Some("nav:page:favlist:page:1:sort:name")
         );
+        assert_eq!(tools[1].callback_data.as_deref(), Some("nav:page:menu"));
         let bottom = kb.inline_keyboard.last().unwrap();
+        assert_eq!(bottom.len(), 1);
         assert!(
             bottom[0]
                 .callback_data
@@ -579,11 +678,68 @@ mod tests {
                 .unwrap()
                 .starts_with("act:unfavnow:")
         );
-        assert_eq!(
-            bottom[1].callback_data.as_deref(),
-            Some("nav:page:favlist:page:1:sort:name")
+        // Only 取消收藏 carries danger; every other button stays default.
+        assert_eq!(bottom[0].style.as_deref(), Some("danger"));
+        for row in &kb.inline_keyboard[..kb.inline_keyboard.len() - 1] {
+            for button in row {
+                assert!(button.style.is_none(), "unexpected style on {button:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn card_without_position_uses_name_only_and_badges_are_escaped() {
+        let (_dir, store) = make_store();
+        let fav = FavoriteEntry {
+            actress_name: "A & <B>".to_string(),
+            created_at: Some("2026-11-02".to_string()),
+            ..Default::default()
+        };
+        let info = FavCardInfo {
+            latest_work_date: "2026-12-05".to_string(),
+            ..Default::default()
+        };
+        let (text, _) = render_favorite_card(
+            &fav,
+            1,
+            1,
+            Some(&info),
+            "date",
+            &HashMap::new(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            &store,
+            &tf,
         );
-        assert_eq!(bottom[2].callback_data.as_deref(), Some("nav:page:menu"));
+        let first = text.lines().next().unwrap();
+        assert_eq!(
+            first, "<b>A &amp; &lt;B&gt;</b>  <i>fav_position:1/1</i>",
+            "{text}"
+        );
+        // An empty position translation drops the italic position entirely.
+        let no_position = |key: &str, args: &[&str]| -> String {
+            if key == "fav_position" {
+                String::new()
+            } else {
+                tf(key, args)
+            }
+        };
+        let (text, _) = render_favorite_card(
+            &fav,
+            1,
+            1,
+            Some(&info),
+            "date",
+            &HashMap::new(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            &store,
+            &no_position,
+        );
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "<b>A &amp; &lt;B&gt;</b>",
+            "{text}"
+        );
+        assert!(text.contains("<i>fav_card_badge_new_work:2</i>"), "{text}");
     }
 
     #[test]
@@ -639,10 +795,13 @@ mod tests {
             &store,
             &tf,
         );
+        let sort_row = kb2
+            .inline_keyboard
+            .iter()
+            .find(|row| row.len() == 2 && row[1].callback_data.as_deref() == Some("nav:page:menu"))
+            .unwrap();
         assert_eq!(
-            kb2.inline_keyboard.last().unwrap()[1]
-                .callback_data
-                .as_deref(),
+            sort_row[0].callback_data.as_deref(),
             Some("nav:page:favlist:page:1:sort:date")
         );
     }
@@ -671,8 +830,7 @@ mod tests {
             &tf,
         );
         assert!(text.contains("fav_card_badge_birthday"));
-        assert!(text.contains("fav_card_age:27"));
-        assert!(text.contains("🎂 1999-12-07"));
+        assert!(text.contains("profile_birth:1999-12-07 · fav_card_age:27"));
     }
 
     #[test]
@@ -696,9 +854,113 @@ mod tests {
         );
         assert!(text.contains("&lt;b&gt;三上&lt;/b&gt;"));
         assert!(!text.contains("<b>三上</b>"));
-        assert!(!text.contains("🎂"));
-        assert!(!text.contains("📐"));
-        assert!(!text.contains("🎬"));
-        assert!(!text.contains("📰"));
+        assert!(!text.contains("profile_birth"));
+        assert!(!text.contains("profile_measurements"));
+        assert!(!text.contains("fav_seg_debut"));
+        assert!(!text.contains("fav_card_works_line"));
+        assert!(!text.contains("detail_nickname"));
+        assert!(!text.contains("detail_agency"));
+        assert!(!text.contains("detail_hobby"));
+        assert!(!text.contains("ui_section_socials"));
+        assert!(!text.contains("ui_section_links"));
+    }
+
+    #[test]
+    fn personal_fields_related_links_and_socials_escape_html_and_skip_unsafe_urls() {
+        let (_dir, store) = make_store();
+        let fav = FavoriteEntry {
+            actress_name: "Actress".to_string(),
+            created_at: Some("2026-05-01".to_string()),
+            ..Default::default()
+        };
+        let info = FavCardInfo {
+            nickname: "<b>Nick</b>".to_string(),
+            agency: "A&B".to_string(),
+            hobby: "   ".to_string(),
+            socials: vec![
+                SocialLink {
+                    label: "<X>".to_string(),
+                    url: "https://x.com/handle".to_string(),
+                },
+                SocialLink {
+                    label: "<i>Bad</i>".to_string(),
+                    url: "javascript:alert(1)".to_string(),
+                },
+                SocialLink {
+                    label: " ".to_string(),
+                    url: "data:text/html,hi".to_string(),
+                },
+            ],
+            related_links: vec![
+                ("Wiki <x>".to_string(), "https://wiki.example/a".to_string()),
+                ("Bad'".to_string(), "javascript:alert(1)".to_string()),
+            ],
+            ..Default::default()
+        };
+        let (text, kb) = render_favorite_card(
+            &fav,
+            1,
+            1,
+            Some(&info),
+            "date",
+            &HashMap::new(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            &store,
+            &tf,
+        );
+        assert!(text.contains("detail_nickname:&lt;b&gt;Nick&lt;/b&gt; · detail_agency:A&amp;B"));
+        assert!(!text.contains("detail_hobby"));
+        assert!(text.contains(
+            "<b>ui_section_links</b>\n<a href=\"https://wiki.example/a\">Wiki &lt;x&gt;</a>"
+        ));
+        assert!(!text.contains("javascript:"));
+        assert!(!text.contains("data:text"));
+        assert!(text.contains(
+            "<b>ui_section_socials</b>\n<a href=\"https://x.com/handle\">&lt;X&gt; · @handle</a> · &lt;i&gt;Bad&lt;/i&gt;"
+        ));
+        assert!(!text.contains("<b>Nick</b>"));
+        assert!(kb.inline_keyboard.iter().flatten().all(|b| b.url.is_none()));
+    }
+
+    #[test]
+    fn long_cards_exceed_caption_limit_for_text_fallback() {
+        assert!(favorite_card_caption_fits(&"a".repeat(1023)));
+        assert!(!favorite_card_caption_fits(&"a".repeat(1024)));
+
+        let (_dir, store) = make_store();
+        let fav = FavoriteEntry {
+            actress_name: "Long Card".to_string(),
+            created_at: Some("2026-05-01".to_string()),
+            ..Default::default()
+        };
+        let long_socials: Vec<SocialLink> = (0..8)
+            .map(|idx| SocialLink {
+                label: format!("Social{idx}{}", "x".repeat(30)),
+                url: format!("https://example.com/{}", "y".repeat(70)),
+            })
+            .collect();
+        let info = FavCardInfo {
+            nickname: "n".repeat(120),
+            agency: "g".repeat(120),
+            hobby: "h".repeat(120),
+            socials: long_socials,
+            ..Default::default()
+        };
+        let (text, _) = render_favorite_card(
+            &fav,
+            1,
+            1,
+            Some(&info),
+            "date",
+            &HashMap::new(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            &store,
+            &tf,
+        );
+        assert!(text.chars().count() >= 1024);
+        assert!(!favorite_card_caption_fits(&text));
+        assert!(text.contains("detail_nickname:"));
+        assert!(text.contains("<b>ui_section_socials</b>"));
+        assert!(text.ends_with("fav_card_added:2026-05-01"));
     }
 }

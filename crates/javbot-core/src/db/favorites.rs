@@ -56,12 +56,6 @@ pub struct SeriesSubscription {
     pub series_name: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct PushStatsUpdate {
-    pub user_id: i64,
-    pub last_check: Option<String>,
-}
-
 pub struct FavoritesManager {
     pub db: Database,
     language_cache: Mutex<HashMap<i64, String>>,
@@ -366,33 +360,6 @@ impl FavoritesManager {
     }
 
     // ----- works tracking -----
-    pub async fn record_actress_work(
-        &self,
-        actress_name: &str,
-        av_id: &str,
-        title: Option<&str>,
-        date: Option<&str>,
-        url: Option<&str>,
-        img: Option<&str>,
-    ) -> bool {
-        let actress_name = actress_name.to_string();
-        let av_id = av_id.to_string();
-        let title = title.map(|s| s.to_string());
-        let date = date.map(|s| s.to_string());
-        let url = url.map(|s| s.to_string());
-        let img = img.map(|s| s.to_string());
-        let db = self.db.clone();
-        db.run(move |conn| {
-            conn.execute(
-                "INSERT INTO actress_works (actress_name, av_id, title, date, url, img) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (actress_name, av_id) DO NOTHING",
-                params![actress_name, av_id, title, date, url, img],
-            )
-        })
-        .await
-        .map(|n| n > 0)
-        .unwrap_or(false)
-    }
-
     pub async fn is_work_seen(&self, user_id: i64, av_id: &str) -> bool {
         let av_id = av_id.to_string();
         let db = self.db.clone();
@@ -403,21 +370,6 @@ impl FavoritesManager {
             Ok(rows.next()?.is_some())
         })
         .await
-        .unwrap_or(false)
-    }
-
-    pub async fn record_user_work(&self, user_id: i64, actress_name: &str, av_id: &str) -> bool {
-        let actress_name = actress_name.to_string();
-        let av_id = av_id.to_string();
-        let db = self.db.clone();
-        db.run(move |conn| {
-            conn.execute(
-                "INSERT INTO user_seen_works (user_id, av_id, actress_name) VALUES (?, ?, ?) ON CONFLICT (user_id, av_id) DO NOTHING",
-                params![user_id, av_id, actress_name],
-            )
-        })
-        .await
-        .map(|n| n > 0)
         .unwrap_or(false)
     }
 
@@ -562,7 +514,7 @@ impl FavoritesManager {
                               (current_mode = 'instant' AND (series.id IS NOT NULL OR favorite.id IS NOT NULL))
                               OR (
                                   ? AND work.digest_released = 1 AND current_mode = 'digest'
-                                  AND favorite.id IS NOT NULL
+                                  AND (favorite.id IS NOT NULL OR series.id IS NOT NULL)
                               )
                           )
                           {allowed_sql}
@@ -1024,6 +976,25 @@ impl FavoritesManager {
         .unwrap_or_default()
     }
 
+    pub async fn get_series_subscriptions(&self, user_id: i64) -> Vec<SeriesSubscription> {
+        let db = self.db.clone();
+        db.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, series_id, series_name FROM user_series_subscriptions WHERE user_id = ? ORDER BY series_id",
+            )?;
+            let rows = stmt.query_map([user_id], |row| {
+                Ok(SeriesSubscription {
+                    user_id: row.get(0)?,
+                    series_id: row.get(1)?,
+                    series_name: row.get(2)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     // ----- export -----
     pub async fn export_favorites(&self, user_id: i64) -> Option<String> {
         let page = self.get_favorites(user_id, 1000, None).await;
@@ -1067,11 +1038,6 @@ impl FavoritesManager {
                 last_check: None,
             },
         }
-    }
-
-    pub async fn set_push_enabled(&self, user_id: i64, enabled: bool) -> bool {
-        self.set_push_mode(user_id, if enabled { "instant" } else { "off" })
-            .await
     }
 
     pub async fn set_push_mode(&self, user_id: i64, mode: &str) -> bool {
@@ -1386,5 +1352,115 @@ impl FavoritesManager {
         })
         .await
         .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_manager() -> (tempfile::TempDir, FavoritesManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("favorites.sqlite3");
+        let manager = FavoritesManager::create(path).await.unwrap();
+        (dir, manager)
+    }
+
+    fn work(id: &str) -> MergedWork {
+        MergedWork {
+            id: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn digest_claims_series_only_outbox_rows() {
+        let (_dir, manager) = test_manager().await;
+        let user_id = 42;
+        assert!(manager.sync_user(user_id, None, None, None).await);
+        assert!(manager.set_push_mode(user_id, "digest").await);
+        assert!(
+            manager
+                .subscribe_series(user_id, "javdb:series-1", "Series One")
+                .await
+        );
+        let queued = manager
+            .enqueue_push_work(
+                user_id,
+                "SER-001",
+                "series",
+                "javdb:series-1",
+                "digest",
+                Some(&work("SER-001")),
+            )
+            .await;
+        assert!(queued);
+        manager.release_push_digests(None).await;
+
+        let deliveries = manager
+            .claim_push_outbox(Some(2_000_000.0), 120.0, None, true)
+            .await;
+        assert_eq!(deliveries.len(), 1);
+        let delivery = &deliveries[0];
+        assert_eq!(delivery.user_id, user_id);
+        assert_eq!(delivery.av_id, "SER-001");
+        assert_eq!(delivery.source_type, "series");
+        assert_eq!(delivery.source_id, "javdb:series-1");
+        assert_eq!(delivery.source_name, "Series One");
+        assert_eq!(delivery.mode, "digest");
+        assert_eq!(
+            delivery.work.as_ref().map(|work| work.id.as_str()),
+            Some("SER-001")
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_dedupes_favorite_and_series_source_for_same_work() {
+        let (_dir, manager) = test_manager().await;
+        let user_id = 43;
+        assert!(manager.sync_user(user_id, None, None, None).await);
+        assert!(manager.set_push_mode(user_id, "digest").await);
+        assert!(manager.add_favorite(user_id, "Actress A", None, None).await);
+        assert!(
+            manager
+                .subscribe_series(user_id, "javdb:series-2", "Series Two")
+                .await
+        );
+        let queued_favorite = manager
+            .enqueue_push_work(
+                user_id,
+                "DUP-001",
+                "favorite",
+                "Actress A",
+                "digest",
+                Some(&work("DUP-001")),
+            )
+            .await;
+        assert!(queued_favorite);
+        // The second enqueue adds a series source to the same outbox row.
+        let queued_series = manager
+            .enqueue_push_work(
+                user_id,
+                "DUP-001",
+                "series",
+                "javdb:series-2",
+                "digest",
+                Some(&work("DUP-001")),
+            )
+            .await;
+        assert!(!queued_series);
+        manager.release_push_digests(None).await;
+
+        let deliveries = manager
+            .claim_push_outbox(Some(2_000_000.0), 120.0, None, true)
+            .await;
+        assert_eq!(deliveries.len(), 1);
+        let delivery = &deliveries[0];
+        assert_eq!(delivery.user_id, user_id);
+        assert_eq!(delivery.av_id, "DUP-001");
+        assert_eq!(delivery.source_type, "favorite");
+        assert_eq!(delivery.source_id, "Actress A");
+        assert_eq!(delivery.source_name, "Actress A");
+        assert_eq!(delivery.mode, "digest");
     }
 }

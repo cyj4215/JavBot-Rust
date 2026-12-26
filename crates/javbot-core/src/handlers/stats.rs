@@ -1,6 +1,9 @@
+use crate::activity::SessionForm;
 use crate::app::AppState;
+use crate::formatters::ui::{join_blocks, rich_para, rich_table, rich_title};
 use crate::handlers::common::{lang_for_update, make_translator};
-use crate::telegram::{Message, Update};
+use crate::navigation::encode_nav;
+use crate::telegram::{InlineKeyboardButton, InlineKeyboardMarkup, Message, Update};
 use std::sync::Arc;
 
 const STAT_KEYS: &[(&str, &str)] = &[
@@ -13,30 +16,46 @@ const STAT_KEYS: &[(&str, &str)] = &[
 
 pub async fn stats_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, _args: &[String]) {
     let lang = lang_for_update(state, update).await;
-    let stats = state.favorites.get_all_stats().await;
-    if stats.is_empty() {
-        let trans = make_translator(state, &lang);
-        let text = (trans)("stats_empty", &[]);
-        let _ = state
-            .telegram
-            .send_message(msg.chat.id, &text, None, None, true)
-            .await;
+    let Some(user) = update.effective_user() else {
         return;
-    }
+    };
+    let stats = state.favorites.get_all_stats().await;
     let trans = make_translator(state, &lang);
     let t = &trans;
-    let mut lines = vec![
-        format!("<b>📊 {}</b>", t("stats_title", &[])),
-        String::new(),
-    ];
-    for (stat_key, label_key) in STAT_KEYS {
-        let value = stats.get(*stat_key).copied().unwrap_or(0);
-        lines.push(format!("{}: <code>{value}</code>", t(label_key, &[])));
-    }
-    let text = lines.join("\n");
+    let text = if stats.is_empty() {
+        join_blocks(&[
+            rich_title(&t("stats_title", &[])),
+            rich_para(&t("stats_empty", &[])),
+        ])
+    } else {
+        let rows: Vec<(String, String)> = STAT_KEYS
+            .iter()
+            .map(|(stat_key, label_key)| {
+                let value = stats.get(*stat_key).copied().unwrap_or(0);
+                (t(label_key, &[]), format!("<code>{value}</code>"))
+            })
+            .collect();
+        join_blocks(&[
+            rich_title(&t("stats_title", &[])),
+            rich_para(&format!("<i>{}</i>", t("stats_subtitle", &[]))),
+            rich_table(&rows),
+        ])
+    };
+    let keyboard = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        t("nav_menu", &[]),
+        encode_nav("menu", &[]),
+    )]]);
     if let Err(err) = state
-        .telegram
-        .send_message(msg.chat.id, &text, Some("HTML"), None, true)
+        .activity
+        .send_replace(
+            &state.telegram,
+            msg,
+            user.id,
+            SessionForm::Rich,
+            &text,
+            None,
+            Some(&keyboard),
+        )
         .await
     {
         tracing::error!("stats command failed: {err}");

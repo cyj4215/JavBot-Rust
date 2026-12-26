@@ -1,20 +1,26 @@
 use crate::activity::SessionForm;
 use crate::app::AppState;
-use crate::formatters::favorites::{FavCardInfo, render_favorite_card, sort_favorites};
+use crate::formatters::favorites::{
+    FavCardInfo, favorite_card_caption_fits, render_favorite_card, sort_favorites,
+};
+use crate::formatters::profile::valid_http_url;
 use crate::handlers::common::{
     empty_favorites_markup, is_allowed, lang_for_update, make_translator, t, tf,
 };
-use crate::models::{ActressProfile, FavoriteEntry, MergedWork, WikiExtra};
+use crate::models::{ActressProfile, FavoriteEntry, MergedWork, SocialLink, WikiExtra};
+use crate::navigation::encode_nav;
 use crate::telegram::{
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, PhotoInput, Update,
 };
 use crate::util::html::escape_html;
 use crate::util::timefmt;
+use futures_util::future::FutureExt;
 use futures_util::stream::{self, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 static NAME_SPLIT: Lazy<Regex> =
@@ -43,6 +49,56 @@ fn fuzzy_match(input_name: &str, fav_name: &str) -> bool {
 
 fn take_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
+}
+
+/// Bodies of the favorites texts already carry their own bold heading
+/// (`<b>已收藏</b>`, `<b>用法</b>`, …); no shelf tag is prepended.
+fn tagged(_state: &Arc<AppState>, _lang: &str, _tag_key: &str, body: &str) -> String {
+    body.to_string()
+}
+
+fn menu_only_keyboard(state: &Arc<AppState>, lang: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        t(state, lang, "nav_menu"),
+        encode_nav("menu", &[]),
+    )]])
+}
+
+fn favorites_menu_keyboard(state: &Arc<AppState>, lang: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(
+            t(state, lang, "menu_favorites"),
+            encode_nav("favlist", &[("page", "1"), ("sort", "date")]),
+        ),
+        InlineKeyboardButton::callback(t(state, lang, "nav_menu"), encode_nav("menu", &[])),
+    ]])
+}
+
+fn build_fav_latest_keyboard(
+    refresh_label: &str,
+    back_label: &str,
+    menu_label: &str,
+) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            InlineKeyboardButton::callback(refresh_label, "hub:favlatest"),
+            InlineKeyboardButton::callback(back_label, "hub:collection"),
+        ],
+        vec![InlineKeyboardButton::callback(
+            menu_label,
+            encode_nav("menu", &[]),
+        )],
+    ])
+}
+
+/// Navigation always attached to a favorites-latest result (footer, empty, failure):
+/// refresh the query, return to the collection hub, or open the main menu.
+fn fav_latest_keyboard(state: &Arc<AppState>, lang: &str) -> InlineKeyboardMarkup {
+    build_fav_latest_keyboard(
+        &t(state, lang, "fav_latest_refresh"),
+        &t(state, lang, "nav_back_collection"),
+        &t(state, lang, "nav_menu"),
+    )
 }
 
 async fn deny_command(state: &Arc<AppState>, msg: &Message, update: &Update) -> bool {
@@ -155,7 +211,14 @@ pub async fn favorite_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
     let query = args.join(" ");
     let query = query.trim();
     if query.is_empty() {
-        reply_html(state, msg.chat.id, &t(state, &lang, "fav_add_usage"), None).await;
+        let text = tagged(
+            state,
+            &lang,
+            "tag_favorites",
+            &t(state, &lang, "fav_add_usage"),
+        );
+        let keyboard = menu_only_keyboard(state, &lang);
+        reply_html(state, msg.chat.id, &text, Some(&keyboard)).await;
         return;
     }
 
@@ -164,7 +227,14 @@ pub async fn favorite_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
     tracing::info!("最终的女优名字列表: {actress_names:?}");
     tracing::info!("女优名字数量: {}", actress_names.len());
     if actress_names.is_empty() {
-        reply_html(state, msg.chat.id, &t(state, &lang, "fav_no_valid"), None).await;
+        let text = tagged(
+            state,
+            &lang,
+            "tag_favorites",
+            &t(state, &lang, "fav_no_valid"),
+        );
+        let keyboard = menu_only_keyboard(state, &lang);
+        reply_html(state, msg.chat.id, &text, Some(&keyboard)).await;
         return;
     }
 
@@ -194,7 +264,7 @@ pub async fn favorite_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
     for actress_name in &actress_names {
         let profile: ActressProfile = state.service.query_profile_async(actress_name).await;
         if !profile.found {
-            results.push(tf(state, &lang, "fav_found", &[actress_name]));
+            results.push(tf(state, &lang, "fav_found", &[&escape_html(actress_name)]));
             continue;
         }
 
@@ -219,7 +289,7 @@ pub async fn favorite_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
             )
             .await;
         if success {
-            let mut parts = vec![tf(state, &lang, "fav_added", &[&star_name])];
+            let mut parts = vec![tf(state, &lang, "fav_added", &[&escape_html(&star_name)])];
             let latest: Vec<&MergedWork> = profile
                 .latest_works
                 .as_deref()
@@ -231,17 +301,14 @@ pub async fn favorite_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
             if !latest.is_empty() {
                 parts.push(t(state, &lang, "fav_latest_works"));
                 for work in latest {
-                    let title = work.title.as_str();
-                    let date = work.date.as_str();
+                    let id = escape_html(work.id.trim());
+                    let title = escape_html(&take_chars(work.title.trim(), 80));
+                    let date = work.date.trim();
                     if !date.is_empty() && date != "未知" {
-                        parts.push(tf(state, &lang, "fav_work_line", &[&work.id, title, date]));
+                        let date = escape_html(date);
+                        parts.push(tf(state, &lang, "fav_work_line", &[&id, &title, &date]));
                     } else {
-                        parts.push(tf(
-                            state,
-                            &lang,
-                            "fav_work_line_no_date",
-                            &[&work.id, title],
-                        ));
+                        parts.push(tf(state, &lang, "fav_work_line_no_date", &[&id, &title]));
                     }
                 }
             }
@@ -251,7 +318,12 @@ pub async fn favorite_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
                 .increment_stat("total_favorites_added", 1)
                 .await;
         } else {
-            results.push(tf(state, &lang, "fav_add_failed", &[&star_name]));
+            results.push(tf(
+                state,
+                &lang,
+                "fav_add_failed",
+                &[&escape_html(&star_name)],
+            ));
         }
     }
 
@@ -263,7 +335,8 @@ pub async fn favorite_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
     if text.chars().count() > MAX_TEXT_LEN {
         text = format!("{}…", take_chars(&text, MAX_TEXT_LEN));
     }
-    edit_waiting(state, waiting.as_ref(), msg.chat.id, &text, None).await;
+    let keyboard = favorites_menu_keyboard(state, &lang);
+    edit_waiting(state, waiting.as_ref(), msg.chat.id, &text, Some(&keyboard)).await;
 }
 
 pub async fn unfavorite_cmd(
@@ -283,13 +356,14 @@ pub async fn unfavorite_cmd(
     let query = args.join(" ");
     let query = query.trim();
     if query.is_empty() {
-        reply_html(
+        let text = tagged(
             state,
-            msg.chat.id,
+            &lang,
+            "tag_favorites",
             &t(state, &lang, "fav_unfav_usage"),
-            None,
-        )
-        .await;
+        );
+        let keyboard = menu_only_keyboard(state, &lang);
+        reply_html(state, msg.chat.id, &text, Some(&keyboard)).await;
         return;
     }
 
@@ -298,7 +372,14 @@ pub async fn unfavorite_cmd(
     tracing::info!("最终的女优名字列表: {actress_names:?}");
     tracing::info!("女优名字数量: {}", actress_names.len());
     if actress_names.is_empty() {
-        reply_html(state, msg.chat.id, &t(state, &lang, "fav_no_valid"), None).await;
+        let text = tagged(
+            state,
+            &lang,
+            "tag_favorites",
+            &t(state, &lang, "fav_no_valid"),
+        );
+        let keyboard = menu_only_keyboard(state, &lang);
+        reply_html(state, msg.chat.id, &text, Some(&keyboard)).await;
         return;
     }
 
@@ -327,7 +408,7 @@ pub async fn unfavorite_cmd(
             match matched {
                 Some(found) => name = found,
                 None => {
-                    results.push(tf(state, &lang, "fav_not_found", &[&name]));
+                    results.push(tf(state, &lang, "fav_not_found", &[&escape_html(&name)]));
                     continue;
                 }
             }
@@ -335,35 +416,30 @@ pub async fn unfavorite_cmd(
 
         let success = state.favorites.remove_favorite(user.id, &name).await;
         if success {
-            results.push(tf(state, &lang, "fav_removed", &[&name]));
+            results.push(tf(state, &lang, "fav_removed", &[&escape_html(&name)]));
             let _ = state
                 .favorites
                 .increment_stat("total_favorites_removed", 1)
                 .await;
         } else {
-            results.push(tf(state, &lang, "fav_remove_failed", &[&name]));
+            results.push(tf(
+                state,
+                &lang,
+                "fav_remove_failed",
+                &[&escape_html(&name)],
+            ));
         }
     }
 
-    let text = format!(
-        "{}\n\n{} /myfav",
-        results.join("\n"),
-        t(state, &lang, "fav_list_title")
-    );
-    edit_waiting(state, waiting.as_ref(), msg.chat.id, &text, None).await;
+    let text = results.join("\n");
+    let keyboard = favorites_menu_keyboard(state, &lang);
+    edit_waiting(state, waiting.as_ref(), msg.chat.id, &text, Some(&keyboard)).await;
 }
 
 fn stored_extra(actress_data: Option<&Value>) -> Option<&serde_json::Map<String, Value>> {
     let data = actress_data?;
     let extra = data.as_object()?.get("extra_info")?;
     extra.as_object()
-}
-
-fn stored_str<'a>(extra: Option<&'a serde_json::Map<String, Value>>, key: &str) -> &'a str {
-    extra
-        .and_then(|map| map.get(key))
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
 }
 
 fn pick(live: &str, stored: &str) -> String {
@@ -423,37 +499,127 @@ async fn get_fav_card_data(state: &Arc<AppState>, star_name: &str) -> Option<Fav
     if img_url.is_empty() {
         return Some(data);
     }
-    data.cover = state
-        .cover_cache
-        .get_or_download(img_url, &state.config.proxy_addr)
-        .await;
+    data.cover = crate::util::perf::stage(
+        "cover",
+        state
+            .cover_cache
+            .get_or_download(img_url, &state.config.proxy_addr),
+    )
+    .await;
     Some(data)
 }
 
-fn card_links(
+fn stored_map_value<'a>(
+    actress_data: Option<&'a Value>,
+    stored: Option<&'a serde_json::Map<String, Value>>,
+    key: &str,
+) -> Option<&'a Value> {
+    stored.and_then(|map| map.get(key)).or_else(|| {
+        actress_data
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(key))
+    })
+}
+
+/// String field from the stored snapshot (`extra_info` map or a flat profile object).
+fn stored_field<'a>(
+    actress_data: Option<&'a Value>,
+    stored: Option<&'a serde_json::Map<String, Value>>,
+    key: &str,
+) -> &'a str {
+    stored_map_value(actress_data, stored, key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+/// Parse socials from `actress_data` saved when the favorite was added.
+fn stored_socials(
+    actress_data: Option<&Value>,
+    stored: Option<&serde_json::Map<String, Value>>,
+) -> Vec<SocialLink> {
+    stored_map_value(actress_data, stored, "socials")
+        .and_then(|value| serde_json::from_value::<Vec<SocialLink>>(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+fn stored_aliases(
+    actress_data: Option<&Value>,
+    stored: Option<&serde_json::Map<String, Value>>,
+) -> Vec<String> {
+    stored_map_value(actress_data, stored, "aliases")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn stored_url(
+    actress_data: Option<&Value>,
+    stored: Option<&serde_json::Map<String, Value>>,
+    key: &str,
+) -> String {
+    stored_field(actress_data, stored, key).trim().to_string()
+}
+
+/// Live socials win; fall back to the snapshot stored with the favorite so cards stay
+/// complete when the profile lookup fails.
+fn card_socials(
     extra: &WikiExtra,
+    actress_data: Option<&Value>,
+    stored: Option<&serde_json::Map<String, Value>>,
+) -> Vec<SocialLink> {
+    if extra.socials.is_empty() {
+        stored_socials(actress_data, stored)
+    } else {
+        extra.socials.clone()
+    }
+}
+
+fn card_aliases(
     data: Option<&FavCardData>,
+    extra: &WikiExtra,
+    actress_data: Option<&Value>,
+    stored: Option<&serde_json::Map<String, Value>>,
+) -> Vec<String> {
+    if let Some(data) = data
+        && !data.aliases.is_empty()
+    {
+        return data.aliases.clone();
+    }
+    if !extra.aliases.is_empty() {
+        return extra.aliases.clone();
+    }
+    stored_aliases(actress_data, stored)
+}
+
+fn card_related_links(
+    data: Option<&FavCardData>,
+    actress_data: Option<&Value>,
+    stored: Option<&serde_json::Map<String, Value>>,
     translator: crate::formatters::ui::TranslateFn<'_>,
 ) -> Vec<(String, String)> {
+    let wiki = data
+        .map(|item| item.wiki_url.clone())
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| stored_url(actress_data, stored, "wiki_url"));
+    let catalog = data
+        .map(|item| item.catalog_url.clone())
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| stored_url(actress_data, stored, "catalog_url"));
     let mut links: Vec<(String, String)> = Vec::new();
-    for social in &extra.socials {
-        let label = take_chars(social.label.trim(), 24);
-        if !label.is_empty() && social.url.starts_with("http") {
-            links.push((label, social.url.clone()));
-        }
+    if let Some(url) = valid_http_url(&wiki) {
+        links.push(("Wikipedia".to_string(), url));
     }
-    if let Some(data) = data {
-        if data.wiki_url.starts_with("http") {
-            links.push(("📖 Wikipedia".to_string(), data.wiki_url.clone()));
-        }
-        if links.len() < 3 && data.catalog_url.starts_with("http") {
-            links.push((
-                translator("fav_card_link_catalog", &[]),
-                data.catalog_url.clone(),
-            ));
-        }
+    if let Some(url) = valid_http_url(&catalog) {
+        links.push((translator("fav_card_link_catalog", &[]), url));
     }
-    links.truncate(3);
     links
 }
 
@@ -487,19 +653,32 @@ async fn render_fav_card(
     let stored = stored_extra(fav.actress_data.as_ref());
     let translator = make_translator(state, lang);
 
+    let actress_data = fav.actress_data.as_ref();
     let info = FavCardInfo {
-        birth_date: pick(&extra.birth_date, stored_str(stored, "birth_date")),
-        height: pick(&extra.height, stored_str(stored, "height")),
-        measurements: pick(&extra.measurements, stored_str(stored, "measurements")),
-        cup: pick(&extra.cup, stored_str(stored, "cup")),
-        birthplace: pick(&extra.birthplace, stored_str(stored, "birthplace")),
-        blood_type: pick(&extra.blood_type, stored_str(stored, "blood_type")),
-        debut: pick(&extra.debut, stored_str(stored, "debut")),
-        active_years: pick(&extra.active_years, stored_str(stored, "active_years")),
-        aliases: data
-            .as_ref()
-            .map(|item| item.aliases.clone())
-            .unwrap_or_default(),
+        birth_date: pick(
+            &extra.birth_date,
+            stored_field(actress_data, stored, "birth_date"),
+        ),
+        height: pick(&extra.height, stored_field(actress_data, stored, "height")),
+        measurements: pick(
+            &extra.measurements,
+            stored_field(actress_data, stored, "measurements"),
+        ),
+        cup: pick(&extra.cup, stored_field(actress_data, stored, "cup")),
+        birthplace: pick(
+            &extra.birthplace,
+            stored_field(actress_data, stored, "birthplace"),
+        ),
+        blood_type: pick(
+            &extra.blood_type,
+            stored_field(actress_data, stored, "blood_type"),
+        ),
+        debut: pick(&extra.debut, stored_field(actress_data, stored, "debut")),
+        active_years: pick(
+            &extra.active_years,
+            stored_field(actress_data, stored, "active_years"),
+        ),
+        aliases: card_aliases(data.as_ref(), extra, actress_data, stored),
         work_count: data.as_ref().and_then(|item| item.work_count),
         latest_work_id: data
             .as_ref()
@@ -513,7 +692,14 @@ async fn render_fav_card(
             .as_ref()
             .map(|item| item.date.clone())
             .unwrap_or_default(),
-        links: card_links(extra, data.as_ref(), &translator),
+        nickname: pick(
+            &extra.nickname,
+            stored_field(actress_data, stored, "nickname"),
+        ),
+        agency: pick(&extra.agency, stored_field(actress_data, stored, "agency")),
+        hobby: pick(&extra.hobby, stored_field(actress_data, stored, "hobby")),
+        socials: card_socials(extra, actress_data, stored),
+        related_links: card_related_links(data.as_ref(), actress_data, stored, &translator),
     };
 
     let today = timefmt::now_local_date();
@@ -540,7 +726,9 @@ async fn render_fav_card(
         keyboard = InlineKeyboardMarkup::new(rows);
     }
 
-    let cover = data.and_then(|item| item.cover);
+    let cover = data
+        .and_then(|item| item.cover)
+        .filter(|_| favorite_card_caption_fits(&caption));
     let q_data = q.and_then(|item| item.data.as_deref()).unwrap_or("");
     match cover {
         Some(bytes) => {
@@ -641,7 +829,8 @@ pub async fn my_favorites_cmd(
         .items;
     if favorites.is_empty() {
         let kb = empty_favorites_markup(state, &lang);
-        reply_html(state, msg.chat.id, &t(state, &lang, "fav_empty"), Some(&kb)).await;
+        let text = tagged(state, &lang, "tag_favorites", &t(state, &lang, "fav_empty"));
+        reply_html(state, msg.chat.id, &text, Some(&kb)).await;
         return;
     }
 
@@ -703,19 +892,148 @@ fn latest_text_line(
     } else {
         work.date.clone()
     };
-    let title = take_chars(&work.title, 40);
-    let mut lines = vec![
-        format!("<b>👩 {}</b>", escape_html(&actress)),
-        format!("🎬 <code>{}</code>", escape_html(&av_id)),
-    ];
-    if av_date != unknown_date {
-        lines.push(format!("📅 {}", escape_html(&av_date)));
-    }
+    let title = take_chars(work.title.trim(), 60);
+    let mut lines = vec![format!("<b>{}</b>", escape_html(&actress))];
     if !title.is_empty() {
-        lines.push(format!("📝 {}", escape_html(&title)));
+        lines.push(format!("<b>{}</b>", escape_html(&title)));
     }
+    let mut meta = vec![format!("<code>{}</code>", escape_html(&av_id))];
+    if av_date != unknown_date {
+        meta.push(format!("<i>{}</i>", escape_html(&av_date)));
+    }
+    lines.push(meta.join("  "));
     lines.push(String::new());
     lines
+}
+
+async fn run_favorites_latest(
+    state: &Arc<AppState>,
+    msg: &Message,
+    lang: &str,
+    favorites: Vec<crate::models::FavoriteEntry>,
+    waiting: Option<&Message>,
+) {
+    // Best-effort typing feedback while the favorites' latest works are fetched.
+    let _ = state.telegram.send_chat_action(msg.chat.id, "typing").await;
+    let names: Vec<String> = favorites
+        .iter()
+        .map(|fav| fav.actress_name.clone())
+        .collect();
+    let results = stream::iter(names.into_iter().map(|actress_name| {
+        let state = Arc::clone(state);
+        async move {
+            let mut works: Vec<(String, MergedWork)> = Vec::new();
+            let profile = match AssertUnwindSafe(state.service.query_profile_async(&actress_name))
+                .catch_unwind()
+                .await
+            {
+                Ok(profile) => profile,
+                Err(_) => {
+                    tracing::warn!("查询收藏女优最新作品失败: {actress_name}");
+                    return Vec::new();
+                }
+            };
+            if profile.found
+                && let Some(latest) = profile.latest_works
+            {
+                for work in latest.into_iter().take(2) {
+                    works.push((actress_name.clone(), work));
+                }
+            }
+            works
+        }
+    }))
+    .buffered(5)
+    .collect::<Vec<Vec<(String, MergedWork)>>>()
+    .await;
+
+    let mut all_works: Vec<(String, MergedWork)> = results.into_iter().flatten().collect();
+    all_works.sort_by(|a, b| b.1.date.cmp(&a.1.date));
+
+    if all_works.is_empty() {
+        let text = tagged(
+            state,
+            lang,
+            "tag_favlatest",
+            &t(state, lang, "fav_latest_empty"),
+        );
+        let keyboard = fav_latest_keyboard(state, lang);
+        edit_waiting(state, waiting, msg.chat.id, &text, Some(&keyboard)).await;
+        return;
+    }
+
+    if let Some(waiting) = waiting {
+        let _ = state
+            .telegram
+            .delete_message(waiting.chat.id, waiting.message_id)
+            .await;
+    }
+
+    let mut actress_by_id: HashMap<String, String> = HashMap::new();
+    for (actress_name, work) in &all_works {
+        if !work.id.is_empty() {
+            actress_by_id
+                .entry(work.id.clone())
+                .or_insert_with(|| actress_name.clone());
+        }
+    }
+
+    let coverless: Vec<(String, MergedWork)> = all_works
+        .iter()
+        .filter(|(_, work)| work.img.trim().is_empty() || work.id.trim().is_empty())
+        .cloned()
+        .collect();
+
+    let translator = make_translator(state, lang);
+    let mut sent_any = false;
+    for chunk in all_works.chunks(BATCH_SIZE) {
+        if send_latest_batch(state, msg.chat.id, chunk, &actress_by_id, &translator).await {
+            sent_any = true;
+        }
+    }
+
+    let title = format!("<b>{}</b>", translator("tag_favlatest", &[]));
+    if sent_any && !coverless.is_empty() {
+        let mut lines = vec![title.clone(), String::new()];
+        for (actress_name, work) in &coverless {
+            lines.extend(latest_text_line(actress_name, work, &translator));
+        }
+        reply_html(state, msg.chat.id, &lines.join("\n"), None).await;
+    }
+
+    if !sent_any {
+        let mut index = 0usize;
+        for chunk in all_works.chunks(BATCH_SIZE) {
+            let mut lines = vec![title.clone(), String::new()];
+            for (actress_name, work) in chunk {
+                lines.extend(latest_text_line(actress_name, work, &translator));
+            }
+            index += chunk.len();
+            if index < all_works.len() {
+                lines.push(translator(
+                    "fav_more_works",
+                    &[&(all_works.len() - index).to_string()],
+                ));
+            }
+            reply_html(state, msg.chat.id, &lines.join("\n"), None).await;
+        }
+    }
+
+    // Always close with a navigable footer, even when every work was coverless and
+    // rendered as text above.
+    let footer = tagged(
+        state,
+        lang,
+        "tag_favlatest",
+        &tf(
+            state,
+            lang,
+            "fav_latest_done",
+            &[&all_works.len().to_string()],
+        ),
+    );
+    let keyboard = fav_latest_keyboard(state, lang);
+    reply_html(state, msg.chat.id, &footer, Some(&keyboard)).await;
 }
 
 pub async fn favorites_latest_cmd(
@@ -739,7 +1057,8 @@ pub async fn favorites_latest_cmd(
         .items;
     if favorites.is_empty() {
         let kb = empty_favorites_markup(state, &lang);
-        reply_html(state, msg.chat.id, &t(state, &lang, "fav_empty"), Some(&kb)).await;
+        let text = tagged(state, &lang, "tag_favorites", &t(state, &lang, "fav_empty"));
+        reply_html(state, msg.chat.id, &text, Some(&kb)).await;
         return;
     }
 
@@ -755,99 +1074,25 @@ pub async fn favorites_latest_cmd(
     )
     .await;
 
-    let names: Vec<String> = favorites
-        .iter()
-        .map(|fav| fav.actress_name.clone())
-        .collect();
-    let results = stream::iter(names.into_iter().map(|actress_name| {
-        let state = state.clone();
-        async move {
-            let mut works: Vec<(String, MergedWork)> = Vec::new();
-            let profile = state.service.query_profile_async(&actress_name).await;
-            if profile.found
-                && let Some(latest) = profile.latest_works
-            {
-                for work in latest.into_iter().take(2) {
-                    works.push((actress_name.clone(), work));
-                }
-            }
-            works
-        }
-    }))
-    .buffered(5)
-    .collect::<Vec<Vec<(String, MergedWork)>>>()
+    let result = AssertUnwindSafe(run_favorites_latest(
+        state,
+        msg,
+        &lang,
+        favorites,
+        waiting.as_ref(),
+    ))
+    .catch_unwind()
     .await;
-
-    let mut all_works: Vec<(String, MergedWork)> = results.into_iter().flatten().collect();
-    all_works.sort_by(|a, b| b.1.date.cmp(&a.1.date));
-
-    if all_works.is_empty() {
-        edit_waiting(
+    if result.is_err() {
+        tracing::error!("favorites latest works query failed");
+        let text = tagged(
             state,
-            waiting.as_ref(),
-            msg.chat.id,
-            &t(state, &lang, "fav_latest_empty"),
-            None,
-        )
-        .await;
-        return;
-    }
-
-    if let Some(waiting) = waiting.as_ref() {
-        let _ = state
-            .telegram
-            .delete_message(waiting.chat.id, waiting.message_id)
-            .await;
-    }
-
-    let mut actress_by_id: HashMap<String, String> = HashMap::new();
-    for (actress_name, work) in &all_works {
-        if !work.id.is_empty() {
-            actress_by_id
-                .entry(work.id.clone())
-                .or_insert_with(|| actress_name.clone());
-        }
-    }
-
-    let coverless: Vec<(String, MergedWork)> = all_works
-        .iter()
-        .filter(|(_, work)| work.img.trim().is_empty() || work.id.trim().is_empty())
-        .cloned()
-        .collect();
-
-    let translator = make_translator(state, &lang);
-    let mut sent_any = false;
-    for chunk in all_works.chunks(BATCH_SIZE) {
-        if send_latest_batch(state, msg.chat.id, chunk, &actress_by_id, &translator).await {
-            sent_any = true;
-        }
-    }
-
-    let title = translator("fav_favlatest_title", &[]);
-    if sent_any && !coverless.is_empty() {
-        let mut lines = vec![format!("<b>{title}</b>"), String::new()];
-        for (actress_name, work) in &coverless {
-            lines.extend(latest_text_line(actress_name, work, &translator));
-        }
-        reply_html(state, msg.chat.id, &lines.join("\n"), None).await;
-    }
-
-    if !sent_any {
-        let mut index = 0usize;
-        for chunk in all_works.chunks(BATCH_SIZE) {
-            let mut lines = vec![format!("<b>{title}</b>"), String::new()];
-            for (actress_name, work) in chunk {
-                lines.extend(latest_text_line(actress_name, work, &translator));
-            }
-            index += chunk.len();
-            if index < all_works.len() {
-                lines.push(translator(
-                    "fav_more_works",
-                    &[&(all_works.len() - index).to_string()],
-                ));
-            }
-            reply_html(state, msg.chat.id, &lines.join("\n"), None).await;
-        }
+            &lang,
+            "tag_favlatest",
+            &t(state, &lang, "fav_latest_failed"),
+        );
+        let keyboard = fav_latest_keyboard(state, &lang);
+        edit_waiting(state, waiting.as_ref(), msg.chat.id, &text, Some(&keyboard)).await;
     }
 }
 
@@ -866,13 +1111,14 @@ pub async fn export_favorites_cmd(
     let lang = lang_for_update(state, update).await;
     let data = state.favorites.export_favorites(user.id).await;
     let Some(data) = data else {
-        reply_html(
+        let text = tagged(
             state,
-            msg.chat.id,
+            &lang,
+            "tag_favorites",
             &t(state, &lang, "fav_export_empty"),
-            None,
-        )
-        .await;
+        );
+        let keyboard = menu_only_keyboard(state, &lang);
+        reply_html(state, msg.chat.id, &text, Some(&keyboard)).await;
         return;
     };
     let count = data.matches("actress_name").count();
@@ -948,10 +1194,13 @@ async fn update_favorite_keyboard(
         "profile_favorite"
     };
     let action = if is_favorited { "unfavnow" } else { "favnow" };
+    // Both states keep the success style: adding is positive, "已收藏" is the
+    // active state whose tap removes the favorite.
     let favorite_button = InlineKeyboardButton::callback(
         t(state, lang, label_key),
         state.callback.act_callback_data(action, actress_name),
-    );
+    )
+    .with_style("success");
     let current = msg.reply_markup.as_ref();
     let mut rows: Vec<Vec<InlineKeyboardButton>> = if let Some(markup) = current {
         let mut rows = Vec::new();
@@ -978,6 +1227,14 @@ async fn update_favorite_keyboard(
                         .unwrap_or(false);
                     if is_fav_button {
                         favorite_button.clone()
+                    } else if button
+                        .callback_data
+                        .as_deref()
+                        .is_some_and(|data| data.starts_with("act:works:"))
+                    {
+                        // Telegram may echo a markup without styles; keep the
+                        // profile card's 「最新作品」 button as the primary action.
+                        button.clone().with_style("primary")
                     } else {
                         button.clone()
                     }
@@ -992,7 +1249,8 @@ async fn update_favorite_keyboard(
             InlineKeyboardButton::callback(
                 t(state, lang, "profile_latest_works_btn"),
                 state.callback.act_callback_data("works", actress_name),
-            ),
+            )
+            .with_style("primary"),
         ]]
     };
     if undo {
@@ -1076,7 +1334,7 @@ async fn rerender_fav_after_unfav(
     if favorites.is_empty() {
         let kb = empty_favorites_markup(state, lang);
         let q_data = q.data.as_deref().unwrap_or("");
-        let text = t(state, lang, "fav_empty");
+        let text = tagged(state, lang, "tag_favorites", &t(state, lang, "fav_empty"));
         if let Err(err) = state
             .activity
             .show_text(
@@ -1256,7 +1514,7 @@ pub async fn favlist_action(
     if favorites.is_empty() {
         let kb = empty_favorites_markup(state, &lang);
         let q_data = q.data.as_deref().unwrap_or("");
-        let text = t(state, &lang, "fav_empty");
+        let text = tagged(state, &lang, "tag_favorites", &t(state, &lang, "fav_empty"));
         if let Err(err) = state
             .activity
             .show_text(
@@ -1289,4 +1547,383 @@ pub async fn favlist_action(
         "",
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BotConfig;
+
+    fn tf(key: &str, args: &[&str]) -> String {
+        if args.is_empty() {
+            key.to_string()
+        } else {
+            format!("{key}:{}", args.join("/"))
+        }
+    }
+
+    /// Mock Telegram API that records each method and its JSON body.
+    struct Mock {
+        base_url: String,
+        calls: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_mock() -> Mock {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let calls_bg = calls.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_bg.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = serde_json::from_str::<Value>(&String::from_utf8_lossy(
+                        &buf[header_end..header_end + len],
+                    ))
+                    .unwrap_or(Value::Null);
+                    let first = headers.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let method = path.rsplit('/').next().unwrap_or("").to_string();
+                    calls.lock().push((method, body.clone()));
+                    let response = serde_json::json!({
+                        "ok": true,
+                        "result": {
+                            "message_id": body.get("message_id").and_then(Value::as_i64).unwrap_or(1),
+                            "chat": {"id": 7, "type": "private"}
+                        }
+                    })
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Mock {
+            base_url: format!("http://{addr}"),
+            calls,
+            task,
+        }
+    }
+
+    async fn mock_state(mock: &Mock) -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BotConfig::test_default(dir.path().join("f.db").to_string_lossy().into_owned());
+        let base = AppState::new_for_test(cfg).await.unwrap();
+        let telegram = crate::telegram::TelegramClient::new("test-token", "")
+            .unwrap()
+            .with_base_url(mock.base_url.clone());
+        let state = Arc::new(AppState {
+            config: base.config.clone(),
+            service: base.service.clone(),
+            favorites: base.favorites.clone(),
+            search_cache: base.search_cache.clone(),
+            callback: base.callback.clone(),
+            telegram,
+            activity: base.activity.clone(),
+            cover_cache: base.cover_cache.clone(),
+            start_time: base.start_time,
+            start_unix: base.start_unix,
+        });
+        (state, dir)
+    }
+
+    fn callback_query_with_markup(markup: Option<InlineKeyboardMarkup>) -> CallbackQuery {
+        CallbackQuery {
+            id: "cb-1".to_string(),
+            from: crate::telegram::User {
+                id: 1001,
+                first_name: "T".to_string(),
+                ..Default::default()
+            },
+            message: Some(Message {
+                message_id: 42,
+                chat: crate::telegram::Chat {
+                    id: 7,
+                    chat_type: "private".to_string(),
+                    ..Default::default()
+                },
+                reply_markup: markup,
+                ..Default::default()
+            }),
+            data: Some("act:update".to_string()),
+        }
+    }
+
+    fn legacy_profile_keyboard(state: &Arc<AppState>) -> InlineKeyboardMarkup {
+        InlineKeyboardMarkup::new(vec![
+            vec![
+                InlineKeyboardButton::callback(
+                    "收藏",
+                    state.callback.act_callback_data("favnow", "三上悠亜"),
+                ),
+                InlineKeyboardButton::callback(
+                    "最新作品",
+                    state.callback.act_callback_data("works", "三上悠亜"),
+                ),
+            ],
+            vec![
+                InlineKeyboardButton::callback("返回", "nav:page:hist:page:1"),
+                InlineKeyboardButton::callback("主菜单", "nav:page:menu"),
+            ],
+        ])
+    }
+
+    async fn edited_rows(mock: &Mock) -> Vec<Vec<InlineKeyboardButton>> {
+        let calls = mock.calls.lock().clone();
+        assert_eq!(calls.len(), 1, "calls={calls:?}");
+        assert_eq!(calls[0].0, "editMessageReplyMarkup");
+        assert_eq!(calls[0].1["message_id"], serde_json::json!(42));
+        serde_json::from_value::<InlineKeyboardMarkup>(calls[0].1["reply_markup"].clone())
+            .expect("reply_markup deserializes")
+            .inline_keyboard
+    }
+
+    #[tokio::test]
+    async fn update_favorite_keyboard_restores_styles_on_legacy_markup() {
+        let mock = start_mock().await;
+        let (state, _) = mock_state(&mock).await;
+
+        // Not favorited yet: 收藏 (success) + 最新作品 (primary), others default.
+        let legacy = legacy_profile_keyboard(&state);
+        let q = callback_query_with_markup(Some(legacy.clone()));
+        update_favorite_keyboard(&state, &q, false, "三上悠亜", "zh_CN", false).await;
+        let rows = edited_rows(&mock).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[0][0].text, "收藏");
+        assert!(
+            rows[0][0]
+                .callback_data
+                .as_deref()
+                .unwrap()
+                .starts_with("act:favnow:")
+        );
+        assert_eq!(rows[0][0].style.as_deref(), Some("success"));
+        assert!(
+            rows[0][1]
+                .callback_data
+                .as_deref()
+                .unwrap()
+                .starts_with("act:works:")
+        );
+        assert_eq!(rows[0][1].style.as_deref(), Some("primary"));
+        assert!(rows[1].iter().all(|button| button.style.is_none()));
+
+        // Already favorited: 已收藏 keeps success, 最新作品 keeps primary.
+        mock.calls.lock().clear();
+        let q = callback_query_with_markup(Some(legacy));
+        update_favorite_keyboard(&state, &q, true, "三上悠亜", "zh_CN", false).await;
+        let rows = edited_rows(&mock).await;
+        assert_eq!(rows[0][0].text, "已收藏");
+        assert!(
+            rows[0][0]
+                .callback_data
+                .as_deref()
+                .unwrap()
+                .starts_with("act:unfavnow:")
+        );
+        assert_eq!(rows[0][0].style.as_deref(), Some("success"));
+        assert_eq!(rows[0][1].style.as_deref(), Some("primary"));
+        assert!(rows[1].iter().all(|button| button.style.is_none()));
+
+        // No reply_markup fallback: 收藏/已收藏 success + 最新作品 primary.
+        for (is_favorited, expected_label) in [(false, "收藏"), (true, "已收藏")] {
+            mock.calls.lock().clear();
+            let q = callback_query_with_markup(None);
+            update_favorite_keyboard(&state, &q, is_favorited, "三上悠亜", "zh_CN", false).await;
+            let rows = edited_rows(&mock).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].len(), 2);
+            assert_eq!(rows[0][0].text, expected_label);
+            assert_eq!(rows[0][0].style.as_deref(), Some("success"));
+            assert_eq!(rows[0][1].text, "最新作品");
+            assert!(
+                rows[0][1]
+                    .callback_data
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("act:works:")
+            );
+            assert_eq!(rows[0][1].style.as_deref(), Some("primary"));
+        }
+    }
+
+    #[test]
+    fn favorites_latest_keyboard_rows_and_callbacks() {
+        let kb = build_fav_latest_keyboard("Refresh", "← Collection", "Menu");
+        assert_eq!(kb.inline_keyboard.len(), 2);
+        let first_row: Vec<(&str, Option<&str>)> = kb.inline_keyboard[0]
+            .iter()
+            .map(|button| (button.text.as_str(), button.callback_data.as_deref()))
+            .collect();
+        assert_eq!(
+            first_row,
+            vec![
+                ("Refresh", Some("hub:favlatest")),
+                ("← Collection", Some("hub:collection")),
+            ]
+        );
+        assert_eq!(kb.inline_keyboard[1].len(), 1);
+        assert_eq!(kb.inline_keyboard[1][0].text, "Menu");
+        assert_eq!(
+            kb.inline_keyboard[1][0].callback_data.as_deref(),
+            Some("nav:page:menu")
+        );
+        assert!(kb.inline_keyboard.iter().flatten().all(|b| b.url.is_none()));
+    }
+
+    #[test]
+    fn card_helpers_prefer_live_data_and_fall_back_to_stored_snapshot() {
+        let snapshot = serde_json::json!({
+            "extra_info": {
+                "nickname": "Snap Nick",
+                "socials": [
+                    {"label": "X", "url": "https://x.com/snap"},
+                    {"label": "Bad", "url": "javascript:alert(1)"}
+                ],
+                "aliases": ["Snap Alias", "  ", 3],
+                "wiki_url": "https://wiki.example/snap",
+                "catalog_url": "javascript:alert(1)"
+            }
+        });
+        let stored = stored_extra(Some(&snapshot));
+        assert_eq!(
+            stored_socials(Some(&snapshot), stored),
+            vec![
+                SocialLink {
+                    label: "X".to_string(),
+                    url: "https://x.com/snap".to_string(),
+                },
+                SocialLink {
+                    label: "Bad".to_string(),
+                    url: "javascript:alert(1)".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            stored_aliases(Some(&snapshot), stored),
+            vec!["Snap Alias".to_string()]
+        );
+        assert_eq!(
+            stored_url(Some(&snapshot), stored, "wiki_url"),
+            "https://wiki.example/snap"
+        );
+
+        // Flat `actress_data` without the `extra_info` wrapper also works.
+        let flat = serde_json::json!({
+            "nickname": "Flat Nick",
+            "socials": [{"label": "Instagram", "url": "https://instagram.com/flat"}],
+            "aliases": ["Flat Alias"]
+        });
+        assert!(stored_extra(Some(&flat)).is_none());
+        assert_eq!(
+            stored_socials(Some(&flat), None),
+            vec![SocialLink {
+                label: "Instagram".to_string(),
+                url: "https://instagram.com/flat".to_string(),
+            }]
+        );
+        assert_eq!(
+            stored_aliases(Some(&flat), None),
+            vec!["Flat Alias".to_string()]
+        );
+
+        let live = WikiExtra {
+            socials: vec![SocialLink {
+                label: "Live".to_string(),
+                url: "https://instagram.com/live".to_string(),
+            }],
+            aliases: vec!["Live Alias".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(card_socials(&live, Some(&snapshot), stored), live.socials);
+        assert_eq!(
+            card_aliases(None, &live, Some(&snapshot), stored),
+            vec!["Live Alias".to_string()]
+        );
+
+        let data = FavCardData {
+            cover: None,
+            title: String::new(),
+            date: String::new(),
+            work_count: None,
+            extra_info: None,
+            work_id: String::new(),
+            aliases: vec!["Data Alias".to_string()],
+            wiki_url: "https://wiki.example/live".to_string(),
+            catalog_url: "ftp://invalid.example/catalog".to_string(),
+        };
+        assert_eq!(
+            card_aliases(Some(&data), &live, Some(&snapshot), stored),
+            vec!["Data Alias".to_string()]
+        );
+        let translator = |key: &str, args: &[&str]| tf(key, args);
+        assert_eq!(
+            card_related_links(Some(&data), Some(&snapshot), stored, &translator),
+            vec![(
+                "Wikipedia".to_string(),
+                "https://wiki.example/live".to_string()
+            )]
+        );
+        assert_eq!(
+            card_related_links(None, Some(&snapshot), stored, &translator),
+            vec![(
+                "Wikipedia".to_string(),
+                "https://wiki.example/snap".to_string()
+            )]
+        );
+    }
 }

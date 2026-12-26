@@ -1,3 +1,4 @@
+use crate::health::{source_fail, source_ok};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +23,64 @@ pub fn is_valid_image_bytes(data: &[u8]) -> bool {
         || data.starts_with(b"GIF89a")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_image_magic_bytes() {
+        assert!(!is_valid_image_bytes(b""));
+        assert!(!is_valid_image_bytes(b"<html>blocked</html>"));
+        assert!(is_valid_image_bytes(b"\xff\xd8\xff\xe0rest"));
+        assert!(is_valid_image_bytes(b"\x89PNG\r\n\x1a\nrest"));
+        assert!(is_valid_image_bytes(b"GIF89arest"));
+        assert!(is_valid_image_bytes(b"RIFF1234WEBPrest"));
+        assert!(!is_valid_image_bytes(b"RIFF1234AVI "));
+    }
+
+    #[tokio::test]
+    async fn download_updates_images_source_health() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut png = vec![0u8; 600];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = png.clone();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        });
+        let url = format!("http://{addr}/cover.png");
+        let downloaded = download_with_reqwest(&url, "", 5).await.unwrap();
+        assert_eq!(downloaded.len(), 600);
+        let ok_entry = crate::health::source_snapshot()
+            .into_iter()
+            .find(|entry| entry.source == "images")
+            .expect("images status recorded");
+        assert!(ok_entry.error.is_none());
+        server.abort();
+
+        assert!(download_with_reqwest("not-a-url", "", 1).await.is_none());
+        let failed_entry = crate::health::source_snapshot()
+            .into_iter()
+            .find(|entry| entry.source == "images")
+            .expect("images failure recorded");
+        assert!(failed_entry.error.is_some());
+    }
+}
+
 fn referer_for(url: &str) -> String {
     let host = url::Url::parse(url)
         .ok()
@@ -35,54 +94,78 @@ fn referer_for(url: &str) -> String {
 }
 
 async fn download_with_reqwest(url: &str, proxy_addr: &str, timeout_secs: u64) -> Option<Vec<u8>> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(timeout_secs));
-    if !proxy_addr.trim().is_empty()
-        && let Ok(proxy) = reqwest::Proxy::all(proxy_addr)
-    {
-        builder = builder.proxy(proxy);
+    let downloaded = async {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(timeout_secs));
+        if !proxy_addr.trim().is_empty()
+            && let Ok(proxy) = reqwest::Proxy::all(proxy_addr)
+        {
+            builder = builder.proxy(proxy);
+        }
+        let client = builder.build().ok()?;
+        let referer = referer_for(url);
+        let resp = client
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .header("Referer", referer)
+            .send()
+            .await
+            .ok()?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?.to_vec();
+        if bytes.len() <= 512 || !is_valid_image_bytes(&bytes) {
+            return None;
+        }
+        Some(bytes)
     }
-    let client = builder.build().ok()?;
-    let referer = referer_for(url);
-    let resp = client
-        .get(url)
-        .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-        .header("Referer", referer)
-        .send()
-        .await
-        .ok()?;
-    if resp.status() != reqwest::StatusCode::OK {
-        return None;
+    .await;
+    if downloaded.is_some() {
+        source_ok("images");
+    } else {
+        tracing::warn!("reqwest 图片下载失败: {}", short_url(url));
+        source_fail("images", "download failed");
     }
-    let bytes = resp.bytes().await.ok()?.to_vec();
-    if bytes.len() <= 512 || !is_valid_image_bytes(&bytes) {
-        return None;
-    }
-    Some(bytes)
+    downloaded
+}
+
+fn short_url(url: &str) -> String {
+    url.chars().take(100).collect()
 }
 
 async fn download_with_curl(url: &str, proxy_addr: &str) -> Option<Vec<u8>> {
-    let mut cmd = tokio::process::Command::new("curl");
-    cmd.arg("-sL").arg("--max-time").arg("20");
-    if !proxy_addr.trim().is_empty() {
-        cmd.arg("-x").arg(proxy_addr);
+    let downloaded = async {
+        let mut cmd = tokio::process::Command::new(crate::services::http::curl_program());
+        cmd.arg("-sL").arg("--max-time").arg("20");
+        if !proxy_addr.trim().is_empty() {
+            cmd.arg("-x").arg(proxy_addr);
+        }
+        cmd.arg("-H").arg("User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .arg("-H").arg("Accept: image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            .arg("-H").arg("Accept-Language: zh-CN,zh;q=0.9,en;q=0.8")
+            .arg("-H").arg(format!("Referer: {}", referer_for(url)))
+            .arg(url);
+        let output = cmd.output().await.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let bytes = output.stdout;
+        if bytes.len() <= 512 || !is_valid_image_bytes(&bytes) {
+            return None;
+        }
+        Some(bytes)
     }
-    cmd.arg("-H").arg("User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .arg("-H").arg("Accept: image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
-        .arg("-H").arg("Accept-Language: zh-CN,zh;q=0.9,en;q=0.8")
-        .arg("-H").arg(format!("Referer: {}", referer_for(url)))
-        .arg(url);
-    let output = cmd.output().await.ok()?;
-    if !output.status.success() {
-        return None;
+    .await;
+    if downloaded.is_some() {
+        source_ok("images");
+    } else {
+        tracing::warn!("curl 图片下载失败: {}", short_url(url));
+        source_fail("images", "download failed");
     }
-    let bytes = output.stdout;
-    if bytes.len() <= 512 || !is_valid_image_bytes(&bytes) {
-        return None;
-    }
-    Some(bytes)
+    downloaded
 }
 
 struct CoverState {
@@ -247,7 +330,7 @@ impl CoverCache {
     }
 
     pub async fn get_or_download(&self, url: &str, proxy_addr: &str) -> Option<Vec<u8>> {
-        if url.is_empty() {
+        if url.is_empty() || !url.starts_with("http") {
             return None;
         }
         if let Some(data) = self.memory_get(url) {

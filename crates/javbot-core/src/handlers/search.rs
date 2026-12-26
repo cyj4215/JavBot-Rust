@@ -1,6 +1,6 @@
 use crate::activity::SessionForm;
 use crate::app::AppState;
-use crate::formatters::ui::TranslateFn;
+use crate::formatters::ui::{TranslateFn, join_blocks, rich_para, rich_title};
 use crate::formatters::{format_profile, work_metadata, work_source_url};
 use crate::handlers::common::{lang_for_update, lang_for_user, make_translator, search_prompt};
 use crate::navigation::encode_nav;
@@ -86,15 +86,16 @@ fn build_work_caption(
     t: TranslateFn<'_>,
     actress_name: Option<&str>,
 ) -> String {
+    // Title-first caption: actress name (or the work title) leads, no shelf tag.
     let mut caption_parts: Vec<String> = Vec::new();
     if let Some(name) = actress_name.filter(|name| !name.is_empty()) {
-        caption_parts.push(escape_html(name));
+        caption_parts.push(format!("<b>{}</b>", escape_html(name)));
     }
     let title = take_chars(work.title.trim(), 140);
     if !title.is_empty() {
         caption_parts.push(format!("<b>{}</b>", escape_html(&title)));
-        caption_parts.push(String::new());
     }
+    caption_parts.push(String::new());
     caption_parts.extend(work_metadata(work, t));
     if let Some(source_url) = work_source_url(&work.url) {
         caption_parts.push(format!(
@@ -227,25 +228,23 @@ async fn show_search_failed(
             encode_nav("menu", &[]),
         )],
     ]);
-    let text = state.service.i18n.t("search_failed", lang);
-    if let Some(waiting) = waiting {
-        let _ = state
+    let text = join_blocks(&[
+        rich_title(&state.service.i18n.t("tag_search", lang)),
+        rich_para(&state.service.i18n.t("search_failed", lang)),
+    ]);
+    if let Some(waiting) = waiting
+        && state
             .telegram
-            .edit_message_text(
-                waiting.chat.id,
-                waiting.message_id,
-                &text,
-                None,
-                Some(&retry_kb),
-                true,
-            )
-            .await;
-    } else {
-        let _ = state
-            .telegram
-            .send_message(msg.chat.id, &text, None, Some(&retry_kb), true)
-            .await;
+            .edit_message_rich_text(waiting.chat.id, waiting.message_id, &text, Some(&retry_kb))
+            .await
+            .is_ok()
+    {
+        return;
     }
+    let _ = state
+        .telegram
+        .send_card(msg.chat.id, &text, Some(&retry_kb))
+        .await;
 }
 
 pub async fn run_search_reply(
@@ -266,6 +265,9 @@ pub async fn run_search_reply(
             data.clone(),
         )]])
     });
+
+    // Best-effort typing feedback while the profile lookup runs.
+    let _ = state.telegram.send_chat_action(msg.chat.id, "typing").await;
 
     let waiting = match state
         .telegram
@@ -319,7 +321,7 @@ pub async fn run_search_reply(
             }
             return;
         }
-        profile = state.service.query_profile_async(query) => profile,
+        profile = crate::util::perf::stage("profile", state.service.query_profile_async(query)) => profile,
     };
 
     if cancel_token.is_cancelled() {
@@ -390,70 +392,76 @@ pub async fn run_search_reply(
     let use_photo = !avatar_url.is_empty() && base_text.chars().count() < 950;
     let uid = user_id.unwrap_or(0);
     let q_data = q.and_then(|query| query.data.as_deref()).unwrap_or("");
-    let show_result = if use_photo {
-        let avatar_bytes = state
-            .cover_cache
-            .get_or_download(&avatar_url, &state.config.proxy_addr)
+    let show_result = crate::util::perf::stage("card", async {
+        if use_photo {
+            let avatar_bytes = crate::util::perf::stage(
+                "cover",
+                state
+                    .cover_cache
+                    .get_or_download(&avatar_url, &state.config.proxy_addr),
+            )
             .await;
-        let photo = match avatar_bytes {
-            Some(bytes) => PhotoInput::Bytes(bytes),
-            None => PhotoInput::Url(avatar_url),
-        };
-        if start_new || q.is_none() {
+            let photo = match avatar_bytes {
+                Some(bytes) => PhotoInput::Bytes(bytes),
+                None => PhotoInput::Url(avatar_url),
+            };
+            if start_new || q.is_none() {
+                state
+                    .activity
+                    .send_replace(
+                        &state.telegram,
+                        msg,
+                        uid,
+                        SessionForm::Photo,
+                        &base_text,
+                        Some(&photo),
+                        keyboard.as_ref(),
+                    )
+                    .await
+            } else {
+                state
+                    .activity
+                    .show_photo(
+                        &state.telegram,
+                        q_data,
+                        msg,
+                        uid,
+                        &photo,
+                        &base_text,
+                        keyboard.as_ref(),
+                        false,
+                    )
+                    .await
+            }
+        } else if start_new || q.is_none() {
             state
                 .activity
                 .send_replace(
                     &state.telegram,
                     msg,
                     uid,
-                    SessionForm::Photo,
+                    SessionForm::Text,
                     &base_text,
-                    Some(&photo),
+                    None,
                     keyboard.as_ref(),
                 )
                 .await
         } else {
             state
                 .activity
-                .show_photo(
+                .show_text(
                     &state.telegram,
                     q_data,
                     msg,
                     uid,
-                    &photo,
                     &base_text,
                     keyboard.as_ref(),
                     false,
                 )
                 .await
         }
-    } else if start_new || q.is_none() {
-        state
-            .activity
-            .send_replace(
-                &state.telegram,
-                msg,
-                uid,
-                SessionForm::Text,
-                &base_text,
-                None,
-                keyboard.as_ref(),
-            )
-            .await
-    } else {
-        state
-            .activity
-            .show_text(
-                &state.telegram,
-                q_data,
-                msg,
-                uid,
-                &base_text,
-                keyboard.as_ref(),
-                false,
-            )
-            .await
-    };
+    })
+    .await;
 
     if let Err(err) = show_result {
         tracing::error!("query failed: {err}");
@@ -473,7 +481,11 @@ pub async fn run_search_reply(
         let limit = state.config.latest_cover_limit.max(0) as usize;
         let selected: Vec<_> = works.iter().take(limit).cloned().collect();
         if !selected.is_empty() {
-            let sent = send_works_media_group(state, msg.chat.id, &selected, t, None).await;
+            let sent = crate::util::perf::stage(
+                "covers",
+                send_works_media_group(state, msg.chat.id, &selected, t, None),
+            )
+            .await;
             if let Some(uid) = user_id {
                 for message in sent {
                     state.activity.attach(uid, message.message_id);
@@ -496,7 +508,7 @@ pub async fn search_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, a
                 &state.telegram,
                 msg,
                 user_id.unwrap_or(0),
-                SessionForm::Text,
+                SessionForm::Rich,
                 &text,
                 None,
                 Some(&keyboard),
@@ -526,8 +538,7 @@ pub async fn on_text(state: &Arc<AppState>, update: &Update, msg: &Message) {
         return;
     }
     if contains_av_code(Some(query)) {
-        crate::handlers::magnet::run_magnet_reply(state, msg, query, user_id, None, None, true)
-            .await;
+        crate::handlers::magnet::magnet_guidance_reply(state, update, msg).await;
         return;
     }
     run_search_reply(state, msg, query, user_id, None, None, true).await;
@@ -613,4 +624,167 @@ pub async fn cancel_search_callback(state: &Arc<AppState>, update: &Update, q: &
         .telegram
         .answer_callback_query(&q.id, Some(&text), false)
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BotConfig;
+    use serde_json::{Value, json};
+
+    struct Mock {
+        base_url: String,
+        calls: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_mock() -> Mock {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let calls_bg = calls.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_bg.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let len = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = serde_json::from_str::<Value>(&String::from_utf8_lossy(
+                        &buf[header_end..header_end + len],
+                    ))
+                    .unwrap_or(Value::Null);
+                    let first = headers.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let method = path.rsplit('/').next().unwrap_or("").to_string();
+                    calls.lock().push((method.clone(), body.clone()));
+                    let response = json!({
+                        "ok": true,
+                        "result": {
+                            "message_id": body.get("message_id").and_then(Value::as_i64)
+                                .or_else(|| body.get("chat_id").and_then(Value::as_i64))
+                                .unwrap_or(1),
+                            "chat": {"id": 7, "type": "private"}
+                        }
+                    })
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Mock {
+            base_url: format!("http://{addr}"),
+            calls,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn search_failed_card_is_v3_rich_with_retry_and_menu() {
+        let mock = start_mock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BotConfig::test_default(dir.path().join("s.db").to_string_lossy().into_owned());
+        let base = crate::app::AppState::new_for_test(cfg).await.unwrap();
+        let state = Arc::new(crate::app::AppState {
+            config: base.config.clone(),
+            service: base.service.clone(),
+            favorites: base.favorites.clone(),
+            search_cache: base.search_cache.clone(),
+            callback: base.callback.clone(),
+            telegram: crate::telegram::TelegramClient::new("test-token", "")
+                .unwrap()
+                .with_base_url(mock.base_url.clone()),
+            activity: base.activity.clone(),
+            cover_cache: base.cover_cache.clone(),
+            start_time: base.start_time,
+            start_unix: base.start_unix,
+        });
+        let msg = Message {
+            message_id: 5,
+            chat: crate::telegram::Chat {
+                id: 7,
+                chat_type: "private".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let waiting = Message {
+            message_id: 6,
+            chat: msg.chat.clone(),
+            ..Default::default()
+        };
+        show_search_failed(&state, &msg, Some(&waiting), "zh_CN", "三上").await;
+        let calls = mock.calls.lock().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "editMessageText");
+        assert_eq!(calls[0].1["message_id"], json!(6));
+        let html = calls[0].1["rich_message"]["html"].as_str().unwrap();
+        assert!(html.starts_with("<h3>搜索</h3>"), "{html}");
+        assert!(html.contains("<p>查询失败，请稍后再试。</p>"), "{html}");
+        assert!(!html.contains("〔"), "{html}");
+        assert!(calls[0].1.get("text").is_none());
+        let kb = &calls[0].1["reply_markup"]["inline_keyboard"];
+        let retry_data = kb[0][0]["callback_data"].as_str().unwrap();
+        assert!(retry_data.starts_with("act:search:"), "{retry_data}");
+        assert_eq!(kb[1][0]["callback_data"], json!("nav:page:menu"));
+
+        // Without a waiting placeholder, the card is sent via sendRichMessage.
+        mock.calls.lock().clear();
+        show_search_failed(&state, &msg, None, "en_US", "Yua").await;
+        let calls = mock.calls.lock().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "sendRichMessage");
+        let html = calls[0].1["rich_message"]["html"].as_str().unwrap();
+        assert!(html.starts_with("<h3>SEARCH</h3>"), "{html}");
+    }
 }

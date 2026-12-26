@@ -24,8 +24,21 @@ cargo run -- healthcheck
 - 回调 token：`prefix:8hexkey:16hex HMAC-SHA256(sig):unix_ts`；`secure_callback` 规则与密钥文件 `<CALLBACK_DB_PATH>.key`（32 字节、0600）不可破坏；旧 2 段 MD5 风格 token 必须拒绝；`favnow`/`unfavnow` 单次消费，其他 act 动作可重用。
 - 明文 `nav:page:...` 仅用于无敏感数据的导航；`src,page,sort,limit` 键白名单不可放宽。
 - 每用户只保留一个活动消息会话（`ActivityManager`）：同形态同聊天原地编辑，失败则发新删旧；文本编辑成功后清空 rank 选择状态，图片编辑不清空。
-- 回调与导航格式、HTML 文本模板、截断长度和 i18n key 属于兼容契约；修改需同步测试和 `docs/parity.md`。
+- 回调与导航格式、截断长度和 i18n key 集合属于兼容契约；HTML 模板可按 `DESIGN.md` 的界面系统重构，但必须同步测试与 `docs/parity.md`。
+- 界面视觉语言为 v3「Telegram 原生卡片」（见 `DESIGN.md` / `docs/ui-redesign-v3.md`）：标题先行（文字卡 `<h3>`→`formatters::ui::rich_title`，照片 caption `<b>`→`caption_title`），三层结构「标题 → 导语/内容 → footer 小字」+ 键盘动作，保留 `01` 编号条目，不加装饰 emoji；`〔 标签 〕` / `formatters::ui::shelf_tag` / `card_header` 不再用于用户输出。
+- 两种渲染模式：纯文字卡片走 Rich Messages（`send_rich_message` / `edit_message_rich_text` 或 `ActivityManager` 的 `SessionForm::Rich` / `show_rich`，经 `join_blocks([rich_title, rich_para, ...])` 生成，块级标签 `<h3>/<h4>/<p>/<footer>/<details><summary>/<table bordered striped>` 必须显式，`skip_entity_detection: true`；发送失败用 `rich_to_basic_html` 降级普通 HTML）；照片 caption 只用普通 HTML（`<b>/<i>/<code>/<a>/<blockquote>`）且 ≤1024，超限/无图回退普通 HTML 文本，不要把富文本块塞进 photo/text 共用的字符串。正文 ≤4096 字符内部上限保持。
+- 按钮语义：`InlineKeyboardButton.style` = `primary`（每屏最多 1 个主行动）/ `success`（正向动作或当前激活状态）/ `danger`（移除类，单独成行）；当前选中项用 `disabled`（`InlineKeyboardButton::disabled`，无 `callback_data`/`url`，设置页当前语言/推送模式 `disabled + success`）；返回、主菜单、翻页、排序等导航按钮默认无色。启动时按三语 `setMyShortDescription` / `setMyDescription`（`bot_short_description` / `bot_description`）；长耗时网络操作前 `send_chat_action("typing")`（best-effort）；回调立即 answer。
+- 新加或改写提示语同步补充三种 locale（三份均为 391 键，key 集合一致；`bot_welcome` 为 `<br>` 两句正文，`rank_error`/`rank_still_loading` 为纯句，`rank_cached` 不含 `<i>`）。
+- 主菜单为 2×2 四入口：搜索女优 / 发现 / 收藏 / 设置；发现页只放热门榜/新人榜，收藏页聚合我的收藏、收藏新作、系列订阅、导出收藏；设置页聚合语言、推送、使用统计、帮助；搜索页自带搜索历史。快捷入口继续使用 `hub:` 回调（`discover`、`collection`、`series`、`favlatest`、`stats`、`exportfav`、`seriesdiscover:<page>`），`nav:` 参数白名单与 `act:` token 格式不得放宽。
+- 磁力搜索不再提供独立入口：不加入主菜单、帮助、启动消息或 Telegram 命令目录；`/search`、`/magnet`、`/m` 与自由文本番号只返回引导卡，指向作品卡片/新作推送里的「磁力 番号」按钮；`act:magnet`/`act:copymagnet` 仅保留作品卡片、作品列表与新作推送等上下文。`run_magnet_reply` 不写搜索历史，历史只显示女优查询。
+- 系列订阅采用「公开选项 → 用户订阅 → 机器人送达」：`系列订阅` 页提供 JavDb 公开系列目录（`hub:seriesdiscover:<page>`，每页 6 项，连续窗口遍历 JavDb 每页 60 项），订阅以 `javdb:` 前缀存入 `user_series_subscriptions`；`get_series_latest_ids` 按前缀分流 JavDb/JavBus，旧 JavBus 订阅保持有效；`series_toggle` 的 `list`/详情/`discover:<page>` 载荷保持兼容。
+- 资料与收藏卡必须把社媒直接写在正文（平台 + 可见 handle/链接），不得只做成链接按钮；收藏卡不提供社媒/链接按钮行。女优资料要展示全部可用个人信息与社媒；收藏卡在 1024 字符上限内补充关键字段，超限回退文本。
+- 热门榜默认发送头像照片卡（`RANK_FEATURE_AVATARS=1`，`RANK_AVATAR_LIMIT` 控制数量），照片带「查看资料」按钮；新人榜解析并展示出道日与作品数，同样支持头像卡；榜单键盘保留跨榜入口与主菜单。
+- 每个界面只呈现当前任务需要的动作；主菜单不再罗列全部功能，具体动作由所在页面的上下文键盘承担。
+- 所有拼入 HTML 的用户/外部数据必须先 `escape_html`；消息 ≤4096 字符，图片 caption ≤1024 字符（超长收藏卡回退为文本）。
 - 推送：全局 `PUSH_ENABLED` 门控、安静时段、SQLite outbox 租约（120s）、单次/汇总模式、无磁力待探查表与 TTL 清理必须保持；发送成功才确认并写入 `user_seen_works`。
+- 每日汇总是收藏女优与系列订阅的新作索引（Rich 卡片）：`<h3>` 标题 `今日新作 · N 部` + `<p><i>` 日期/女优数/系列数 + `01` 分组条目（`<p><b>01</b>  <b>名称</b><br>` 每部作品一行：番号 · 日期 · 标题）+ 两列 `磁力 番号` 按钮 + `收藏` / `主菜单` + `<footer>` 提示；不贴原始磁力串（即时通知继续保留可复制磁力）。汇总 SQL 的 digest 分支必须同时允许 `favorite.id` 与 `series.id` 来源，并按 `source_rank` 让收藏来源优先于系列来源；每个女优/系列最多 3 部、每批最多 15 部；名称、标题与番号在转义前按上限截断，消息 ≤4096。
+- 3 日收藏报告（`favorites_report_at`，3 天节流、安静时段、仅开启推送且有收藏的用户）先报近 3 日新作、再报其余收藏：统计窗口为发送日往前 3 天（含发送日）；最多检查最近收藏的 50 位，最多列 8 部新作（每女优最多 2 部），只对入列作品查询磁力数量；其余收藏名最多列 12 个；无新作时用最近作品兜底；省略、未查到与仅统计 50 位都有说明；底部固定 `收藏新作` / `我的收藏` / `主菜单`；字段截断在转义前完成，保证单条 ≤4096。旧 `report_*` 版式键保留：`report_title` 仍作报告标题，`report_latest` / `report_resource_*` / `report_no_works` 等其余旧版式键不再参与新报告渲染。
 - 外部站点：JavBus 直连抓取限速 0.5/s；JavDb 2s 串行 + Cloudflare 冷却 + curl 子进程兜底；MissAV 403 冷却 5 分钟；Sukebei 变体并行搜索；Wiki 1/s。
 - 不把密钥、Token、代理凭据写入日志、`Debug` 输出或 CLI JSON。
 

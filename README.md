@@ -1,6 +1,6 @@
 # JavBot-Rust
 
-JavBot-Rust 是一个纯 Rust 实现的 Telegram JAV 女优信息查询机器人：发送女优姓名或番号即可查询个人资料、作品与磁力链接，并支持收藏、排行榜/新人榜、新作推送、搜索历史、多语言和健康检查。
+JavBot-Rust 是一个纯 Rust 实现的 Telegram JAV 女优信息查询机器人：发送女优姓名查询个人资料与作品，磁力链接作为作品卡片上的动作出现；支持收藏、排行榜/新人榜、新作推送、系列订阅、搜索历史、多语言和健康检查。
 
 本项目是 JavBot（Python）的完整 Rust 重写，保持与 Python 版兼容的 SQLite schema（15 张表与索引）、`data/` 运行数据布局、回调 token 签名格式以及用户可见交互语义，可用于从旧版平滑迁移；迁移前请先备份数据库与 `data/` 目录。
 
@@ -27,24 +27,26 @@ JavBot-Rust 是一个纯 Rust 实现的 Telegram JAV 女优信息查询机器人
 | 功能 | 说明 |
 | --- | --- |
 | 🔍 女优搜索 | 日文/中文/英文名、罗马音、繁简转换、别名与模糊匹配 |
-| 📋 个人资料 | Wikipedia/Wikidata 简介、生日、身高、三围、罩杯与社媒链接 |
-| 🎬 作品查询 | 最新作品、高分作品、封面、作品详情与系列订阅 |
-| 🧲 磁力搜索 | `/search` `/magnet` `/m` 或直接发送番号；JavBus/MissAV/Sukebei 聚合，JavDb 兜底，按 info-hash 去重排序 |
-| 🏆 热门与新人 | `/rank` 热门榜与 `/rookie` 新人榜；支持翻页、点按名字复制、群聊回复序号查询 |
-| ⭐ 收藏管理 | `/fav` `/unfav` `/myfav` `/exportfav` `/favlatest`；轮播卡片、去重、导出 JSON |
-| 📢 新作推送 | 收藏女优新作检查、系列新作、无磁力作品延迟探查、每日汇总、安静时段与 SQLite outbox 重试 |
+| 📋 个人资料 | Wikipedia/Wikidata 简介、生日、身高、三围、罩杯、履历与社媒账号；社媒以「平台 + 可见 handle/链接」直接写在资料与收藏卡正文 |
+| 🎬 作品查询 | 最新作品、高分作品、封面、作品详情与系列订阅；`/series` 页可从 JavDb 公开系列目录按每页 6 项的连续窗口发现选项并订阅（覆盖 JavDb 每页 60 项），作品详情也会显示系列名与订阅按钮 |
+| 🧲 磁力入口 | 不再单独开放磁力搜索：在作品卡片、作品列表、新作推送、每日汇总或 3 日收藏报告点「磁力 番号」；JavBus/MissAV/Sukebei 聚合，JavDb 兜底，按 info-hash 去重排序 |
+| 🏆 热门与新人 | `/rank` 热门榜与 `/rookie` 新人榜；默认附带头像照片卡与「查看资料」按钮，新人榜展示出道日与作品数；支持翻页、跨榜切换与群聊回复序号查询 |
+| ⭐ 收藏管理 | `/fav` `/unfav` `/myfav` `/exportfav` `/favlatest`；轮播卡片、去重、导出 JSON；收藏新作结束后提供重新查询、返回收藏与主菜单 |
+| 📢 新作推送 | 收藏女优新作检查、系列新作、无磁力作品延迟探查、安静时段与 SQLite outbox 重试 |
+| 🗂 周期报告 | 每日汇总：收藏女优与系列订阅的新作索引（日期与对象数摘要、`01` 分组、作品行、两列磁力按钮，不贴原始磁力串）；3 日收藏报告：近 3 日新作优先、其余收藏点名、无新作用最近作品兜底，带原始磁力之外的磁力状态、上限/省略说明与下一步按钮 |
 | 📜 搜索历史 | `/history` 最近搜索记录一键重查 |
 | 📊 使用统计 | `/stats` 全局使用数据 |
 | 🌐 多语言 | 中文 / English / 日本語，默认跟随 Telegram 客户端语言 |
 | 🔒 安全回调 | HMAC-SHA256 签名、单次/可重用动作令牌、7 天 TTL、JSON 回调存储持久化 |
 | 🩺 运维能力 | `javbot healthcheck` 检查配置/SQLite/心跳；`/admin` 查看缓存、性能、数据源与错误报告 |
+| 🧭 交互界面 | v3「Telegram 原生卡片」：文字卡片走 Rich Messages（标题先行 `<h3>` + 导语/内容 + `<footer>` 小字，帮助与长列表用 `<details>` 折叠，统计用两列表格），照片 caption 保持普通 HTML（标题 `<b>`，≤1024 字符）；按钮带 `primary`/`success`/`danger` 语义色与 `disabled` 选中态，长耗时操作前显示 typing；无装饰 emoji；主菜单为搜索女优/发现/收藏/设置四个模块入口，具体动作由所在页面承担 |
 
 ## 系统要求
 
 - Rust **1.89+**（edition 2024，仓库通过 `rust-toolchain.toml` 选择 stable 工具链）
 - 一个 Telegram Bot Token（通过 [@BotFather](https://t.me/BotFather) 创建）
 - 可选：Docker 20.10+ 与 Docker Compose v2
-- 本地运行时部分 JavDb 抓取在 TLS 指纹受限时会调用系统 `curl`；若需该兜底能力，请确保容器或宿主机已安装 `curl`（官方 Docker 镜像已包含）
+- 本地运行时部分 JavDb 抓取在 TLS 指纹受限时会调用 `curl`；若 PATH 中存在 `curl-impersonate-chrome` / `curl-impersonate` / `curl_chrome116` 会优先使用，否则回退系统 `curl`（官方 Docker 镜像已包含 `curl`）
 - Linux/macOS 推荐；Windows 下建议使用 WSL2 或 Docker
 
 ## 快速开始
@@ -73,6 +75,16 @@ cargo run --release -- serve
 3. 将旧 `data/` 放置到新项目对应工作目录；如原部署使用自定义 `SQLITE_PATH`、`CALLBACK_DB_PATH` 或 `COVER_CACHE_DIR`，保持路径一致即可复用原数据库与回调文件。
 4. 启动新版后运行 `javbot healthcheck` 确认配置、SQLite 与心跳正常。
 
+如果数据仍在旧版 MySQL 8 中，可先用 CLI 生成新的 SQLite 文件（不会覆盖已存在的目标文件，并校验行数/外键/完整性）：
+
+```bash
+javbot migrate-mysql-to-sqlite data/javbot.db -- \
+  docker exec -i <mysql容器> sh -c \
+  'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u "$MYSQL_USER" "$MYSQL_DATABASE" "$@"' mysql
+```
+
+如需把旧版 SQLite 收藏数据回写 MySQL，可使用 `javbot migrate-sqlite-to-mysql <sqlite文件> -- <mysql客户端命令>`（会创建旧版表并输出各表行数）。
+
 ## Docker 部署
 
 ```bash
@@ -98,6 +110,8 @@ javbot healthcheck                  # 检查配置/SQLite/心跳；健康退出 
 javbot check-config                 # 校验环境变量
 javbot check-config --json          # 输出脱敏配置 JSON
 javbot version                      # 输出版本
+javbot migrate-mysql-to-sqlite <目标.db> -- <mysql客户端命令>  # 旧 MySQL 导入新 SQLite
+javbot migrate-sqlite-to-mysql <源.db> -- <mysql客户端命令>    # 旧 SQLite 收藏数据迁移到 MySQL
 javbot --env-file /dev/null serve   # 忽略本地 .env（仍读取进程环境变量）
 ```
 
@@ -110,13 +124,14 @@ javbot --env-file /dev/null serve   # 忽略本地 .env（仍读取进程环境�
 | `/start` | - | 主菜单 |
 | `/help` | - | 帮助 |
 | `/s` | `<名称>` | 搜索女优资料 |
-| `/search` `/magnet` `/m` | `<番号/关键词>` | 搜索磁力链接，可附加 `1080p 中字 mkv` 等过滤词 |
+| `/search` `/magnet` `/m` | `<番号/关键词>` | 兼容入口：不再执行独立搜索，返回指向作品卡片磁力按钮的引导卡 |
 | `/rank` | `[数量] [页码]` | 热门女优榜（最多 100 条） |
 | `/rookie` | `[数量] [页码]` | 近期出道女优 |
 | `/fav` | `<女优名>[,;；...]` | 批量收藏 |
 | `/unfav` | `<女优名>[,;；...]` | 批量取消收藏 |
 | `/myfav` | `[date|name|recent]` | 收藏轮播 |
 | `/favlatest` | - | 收藏女优最新作品 |
+| `/series` | - | 发现、查看并取消系列订阅（选项来自 JavDb 公开系列目录） |
 | `/exportfav` | - | 导出收藏为 JSON 文件 |
 | `/push` | `[on|digest|off]` | 新作推送模式 |
 | `/history` | `[页码]` | 最近搜索历史 |
@@ -124,7 +139,20 @@ javbot --env-file /dev/null serve   # 忽略本地 .env（仍读取进程环境�
 | `/language` | `[zh_CN|en_US|ja_JP]` | 切换界面语言 |
 | `/admin` | - | 健康报告（仅 `ADMIN_USER_ID`，私聊） |
 
-直接发送女优名会走资料搜索；发送番号（如 `SSIS-123`）会走磁力搜索。在 `/rank` 榜单消息下直接回复序号（群聊需回复榜单主消息）可查看对应女优。
+直接发送女优名会走资料搜索；发送番号（如 `SSIS-123`）不再自动搜磁力，只返回引导卡。磁力入口在女优资料 →「最新作品」、作品列表、新作推送、每日汇总与 3 日收藏报告的「磁力 番号」按钮。在 `/rank` 榜单消息下直接回复序号（群聊需回复榜单主消息）可查看对应女优。
+
+### 界面与导航
+
+- **视觉语言（v3，2026-12-26）**：每张卡片标题先行——文字卡片用 Rich Messages（`<h3>` 标题 + 导语/内容 `<p>` + 最多一块 `<footer>` 小字），照片卡片 caption 继续用普通 HTML（`<b>` 标题，≤1024 字符，超限回退文本）；`01` 编号条目保留，分隔以留白为主，不使用装饰 emoji。帮助命令分组与长列表用 `<details>` 折叠，统计用两列表格；主行动用 `primary`（每屏最多 1 个）、正向/激活状态用 `success`、移除类用 `danger` 且单独成行，当前选中项用 `disabled`（不可点击）。长耗时网络操作前会发送 typing 状态；启动时按三语设置机器人短描述与描述。设计依据见 [docs/ui-redesign-v3.md](docs/ui-redesign-v3.md)，完整规则见 [DESIGN.md](DESIGN.md)。
+- **主菜单**：`/start` 为 2×2 四入口：搜索女优 / 发现、收藏 / 设置。主菜单不再罗列全部功能，具体动作由所在页面承担。
+- **发现页**：只放热门榜与新人榜；热门榜默认发送带「查看资料」按钮的头像照片卡，新人榜显示出道日与作品数并同样支持头像卡；两个榜单可互相切换。
+- **收藏页**：聚合我的收藏、收藏新作、系列订阅、导出收藏；收藏新作结束后提供「重新查询 / 返回收藏 / 主菜单」等返回选项。
+- **搜索页**：自带搜索历史入口；发送女优名即可查询，不再放磁力搜索按钮。
+- **系列订阅**：不登录外部站点。`系列订阅` 页点「发现可订阅系列」从 JavDb 公开系列目录选择（每页 6 项的连续窗口，覆盖 JavDb 每页 60 项，显示作品数、已订阅状态）；订阅记录以 `javdb:` 前缀保存并按前缀分流 JavDb/JavBus 新作检查，旧 JavBus 订阅继续有效；作品详情也会显示系列名与订阅按钮。
+- **设置页**：`设置` 与 `/push`、`/language`（无参数）共用同一张偏好卡，包含三种语言、三种推送模式、使用统计与帮助；导出收藏移到收藏页；当前选项为不可点击的 `disabled` 按钮并带 `success` 样式，切换后原地刷新。
+- **推送与报告**：开启推送后，`每日汇总` 把收藏女优与系列订阅的新作合成一条索引（即时通知保留可复制原始磁力；汇总只给「磁力 番号」按钮与 `收藏`/`主菜单`，不再贴磁力串）；`3 日收藏报告` 每 3 天发给开启推送且有收藏的用户，统计窗口为发送日往前 3 天（含发送日），先报近 3 日新作（最多 8 部，带磁力状态与按钮），再点名其余暂无新作的收藏；没有新作时给出最近作品与说明。省略、未查到、仅统计最近 50 位都会在报告里写明；两份消息都按字段上限截断并守 4096 字符，结尾固定给出下一步。设置与帮助会说明两种推送模式和 3 日收藏报告的关系。
+- **资料与收藏卡**：社媒账号直接写在正文（平台 + 可见 handle/链接），不再只作为链接按钮；资料页覆盖全部可用个人信息，收藏卡在 1024 字符上限内补充关键字段并在超限时回退文本。
+- **兼容**：全部旧命令（`/search` `/magnet` `/m` 解析为引导卡）、`lang:` / `pushmode:` 回调、`nav:page:...` 导航与 `act:` 签名按钮继续可用；新增的 `hub:discover` / `hub:collection` / `hub:series` / `hub:favlatest` / `hub:stats` / `hub:exportfav` / `hub:seriesdiscover:<page>` 只负责无敏感数据的快捷入口。
 
 ## 配置说明
 
@@ -172,7 +200,7 @@ javbot --env-file /dev/null serve   # 忽略本地 .env（仍读取进程环境�
 | `PROFILE_CACHE_TTL` | `1800` | 资料卡缓存时长（秒） |
 | `RANK_LIMIT_DEFAULT` | `20` | 榜单默认数量 |
 | `RANK_PAGE_DEFAULT` | `1` | 榜单默认页码 |
-| `RANK_FEATURE_AVATARS` | `0` | 是否在榜单中附带头像 |
+| `RANK_FEATURE_AVATARS` | `1` | 是否在热门榜/新人榜中附带头像照片卡（默认开启） |
 | `RANK_AVATAR_LIMIT` | `3` | 每页附带头像数量上限 |
 | `RANK_CACHE_TTL` | `900` | 榜单缓存时长（秒） |
 
@@ -225,14 +253,14 @@ data/
 │   │   │   ├── navigation.rs   # 导航状态辅助
 │   │   │   ├── db/             # SQLite schema、收藏/推送、搜索缓存
 │   │   │   ├── services/       # i18n、HTTP、外部数据源、聚合与 Resolver
-│   │   │   ├── formatters/     # 资料/作品/磁力/收藏/排行/推送 HTML 与键盘
+│   │   │   ├── formatters/     # 资料/作品/磁力/收藏/排行/推送 HTML 与键盘；ui.rs 提供 v3 富文本基础件（rich_title/rich_para/rich_footer/rich_details/rich_table/caption_title/rich_to_basic_html 等）
 │   │   │   ├── handlers/       # 命令、回调路由与各功能处理器
 │   │   │   ├── telegram/       # Telegram Bot API 客户端与类型
-│   │   │   └── activity.rs / image_cache.rs / health.rs / healthcheck.rs / app.rs
+│   │   │   └── activity.rs / image_cache.rs / health.rs / healthcheck.rs / app.rs / migration.rs
 │   │   ├── locales/            # zh_CN / en_US / ja_JP 翻译 JSON
-│   │   ├── examples/           # live_probe.rs 联网/真实 API 探测工具
+│   │   ├── examples/           # live_probe.rs 联网探测；ui_preview.rs 三语卡片文案预览
 │   │   └── tests/              # foundation 与 mock Telegram 入站 E2E 测试
-│   └── javbot/                 # 可执行文件（serve/healthcheck/check-config/version）
+│   └── javbot/                 # 可执行文件（serve/healthcheck/check-config/migrate-*/version）
 ├── docs/                       # 架构与迁移验证文档
 ├── spec/                       # rust-anything spec-first 项目说明与验收用例
 ├── .github/workflows/ci.yml    # CI：fmt、clippy、test、release build
@@ -259,6 +287,21 @@ cargo build --workspace --release
 - `tests/inbound_e2e.rs` 使用本地 mock Telegram API 覆盖入站命令与回调全链路；
 - 自动化测试不依赖真实 Telegram 帐号或外部站点。
 
+### 界面文案预览
+
+`crates/javbot-core/examples/ui_preview.rs` 使用真实 `zh_CN` / `en_US` / `ja_JP` 翻译和三语数据打印资料卡、即时推送卡、每日汇总、3 日收藏报告、磁力卡、收藏卡与榜单卡（v3 输出的实际格式），便于改文案和界面结构时做快速目检：
+
+```bash
+cargo run -p javbot-core --example ui_preview
+```
+
+网页版交互预览在 [docs/ui-preview/index.html](docs/ui-preview/index.html)：打开即可从 22 个界面里选择（含每日汇总、3 日收藏报告与无新作报告），或在手机预览中点击按钮；该静态预览对应 2026-12-22 的「录像店货架」版本，v3 界面的当前形态以 [docs/ui-redesign-v3.md](docs/ui-redesign-v3.md) 与 `ui_preview` 输出为准。也可以本地起静态服务：
+
+```bash
+python3 -m http.server 8765 --bind 127.0.0.1 --directory docs/ui-preview
+# 打开 http://127.0.0.1:8765/
+```
+
 ### 联网探测（可选）
 
 `crates/javbot-core/examples/live_probe.rs` 用于在真实网络与真实 Telegram Bot API 下做手动冒烟探测：
@@ -275,6 +318,10 @@ cargo run -p javbot-core --example live_probe
 
 - [docs/architecture.md](docs/architecture.md)：分层架构、数据流、持久化结构、后台任务与外部数据源。
 - [docs/parity.md](docs/parity.md)：与 Python 原版的兼容范围、实现差异及已执行的验证记录。
+- [DESIGN.md](DESIGN.md)：交互界面视觉系统（v3「Telegram 原生卡片」：标题先行、两种渲染模式、按钮语义、交互反馈与兼容契约）。
+- [docs/ui-redesign-v3.md](docs/ui-redesign-v3.md)：对话界面 v3 的设计依据、Bot API 调研与各界面结构。
+- [docs/ui-preview/index.html](docs/ui-preview/index.html)：可点击的界面改版预览（对应 2026-12-22 货架版本；v3 以 `ui-redesign-v3.md` 与 `ui_preview` 输出为准，合成演示数据）。
+- [PRODUCT.md](PRODUCT.md)：产品事实、用户、约束与持久原则。
 - [spec/SPEC.md](spec/SPEC.md)：rust-anything spec-first 的输入/输出/错误范围说明。
 - [AGENTS.md](AGENTS.md)：仓库开发约束与兼容性不变量。
 - [CONTRIBUTING.md](CONTRIBUTING.md)：贡献流程、开发命令与提交检查清单。

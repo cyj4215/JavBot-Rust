@@ -1,7 +1,7 @@
 use crate::app::AppState;
-use crate::formatters::ui::{TranslateFn, page_header};
+use crate::formatters::ui::{TranslateFn, join_blocks, rich_para, rich_title};
 use crate::formatters::works::{work_metadata, work_source_url};
-use crate::handlers::common::{lang_for_update, make_translator};
+use crate::handlers::common::{lang_for_update, make_translator, waiting_reply};
 use crate::handlers::search::parse_decimal_i64;
 use crate::models::{JavBusWork, MergedWork};
 use crate::navigation::encode_nav;
@@ -9,6 +9,8 @@ use crate::telegram::{
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, PhotoInput, Update,
 };
 use crate::util::html::escape_html;
+use futures_util::future::FutureExt;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 fn take_chars(text: &str, limit: usize) -> String {
@@ -16,7 +18,19 @@ fn take_chars(text: &str, limit: usize) -> String {
 }
 
 async fn load_profile_works(state: &Arc<AppState>, name: &str) -> (Vec<MergedWork>, bool) {
-    let profile = state.service.query_profile_async(name).await;
+    let profile = match AssertUnwindSafe(crate::util::perf::stage(
+        "data",
+        state.service.query_profile_async(name),
+    ))
+    .catch_unwind()
+    .await
+    {
+        Ok(profile) => profile,
+        Err(_) => {
+            tracing::warn!("获取作品失败: {name}");
+            return (Vec::new(), true);
+        }
+    };
     if profile.found
         && let Some(works) = profile.latest_works
         && !works.is_empty()
@@ -31,7 +45,8 @@ async fn get_profile_works(state: &Arc<AppState>, name: &str) -> Vec<MergedWork>
     works
 }
 
-fn build_work_detail(work: &JavBusWork, t: TranslateFn<'_>) -> String {
+fn build_work_detail(work: &JavBusWork, t: TranslateFn<'_>, series_name: Option<&str>) -> String {
+    // Title-first: the (Chinese) title leads; the shelf tag is gone.
     let mut parts: Vec<String> = Vec::new();
     let title_cn = work.title_cn.trim();
     let title = work.title.trim();
@@ -69,6 +84,12 @@ fn build_work_detail(work: &JavBusWork, t: TranslateFn<'_>) -> String {
         parts.push(String::new());
     }
     parts.extend(work_metadata(work, t));
+    if let Some(series_name) = series_name.map(str::trim).filter(|name| !name.is_empty()) {
+        parts.push(t(
+            "work_series",
+            &[&escape_html(&take_chars(series_name, 80))],
+        ));
+    }
     parts.join("\n")
 }
 
@@ -99,8 +120,10 @@ fn build_works_page(
     let idx_label = (idx + 1).to_string();
     let total_label = total.to_string();
     let works_page = t("works_page", &[&idx_label, &total_label]);
-    let header_title = format!("🎬 {}", escape_html(star_name));
-    let mut caption_parts = vec![page_header(&header_title, Some(&works_page))];
+    let mut caption_parts = vec![
+        format!("<b>{}</b>", escape_html(star_name)),
+        format!("<i>{}</i>", works_page),
+    ];
     if !title.is_empty() {
         caption_parts.push(String::new());
         caption_parts.push(format!("<b>{}</b>", escape_html(&title)));
@@ -130,10 +153,14 @@ fn build_works_page(
                 &format!("{av_id}|{star_name}|{idx}{src_suffix}"),
             ),
         ));
-        nav_row.push(InlineKeyboardButton::callback(
-            t("work_magnet_btn", &[]),
-            state.callback.act_callback_data("magnet", av_id),
-        ));
+        // The magnet button is the single primary action on a works page.
+        nav_row.push(
+            InlineKeyboardButton::callback(
+                t("work_magnet_btn", &[]),
+                state.callback.act_callback_data("magnet", av_id),
+            )
+            .with_style("primary"),
+        );
     }
     if idx + 1 < total {
         nav_row.push(InlineKeyboardButton::callback(
@@ -156,14 +183,13 @@ fn build_works_page(
         Some(back) => format!("{star_name}|src={back}"),
         None => star_name.to_string(),
     };
-    keyboard.push(vec![InlineKeyboardButton::callback(
-        t("nav_back", &[]),
-        state.callback.act_callback_data("favquery", &back_data),
-    )]);
-    keyboard.push(vec![InlineKeyboardButton::callback(
-        t("nav_menu", &[]),
-        encode_nav("menu", &[]),
-    )]);
+    keyboard.push(vec![
+        InlineKeyboardButton::callback(
+            t("nav_back", &[]),
+            state.callback.act_callback_data("favquery", &back_data),
+        ),
+        InlineKeyboardButton::callback(t("nav_menu", &[]), encode_nav("menu", &[])),
+    ]);
 
     let caption = caption_parts.join("\n");
     (caption, Some(InlineKeyboardMarkup::new(keyboard)), img_url)
@@ -183,17 +209,20 @@ async fn show_work_card(
     };
     let q_data = q.data.as_deref().unwrap_or("");
     let result = if let Some(img_url) = img_url.filter(|value| !value.is_empty()) {
-        let img_bytes = state
-            .cover_cache
-            .get_or_download(img_url, &state.config.proxy_addr)
-            .await;
+        let img_bytes = crate::util::perf::stage(
+            "cover",
+            state
+                .cover_cache
+                .get_or_download(img_url, &state.config.proxy_addr),
+        )
+        .await;
         let photo = match img_bytes {
             Some(bytes) => PhotoInput::Bytes(bytes),
             None => PhotoInput::Url(img_url.to_string()),
         };
-        state
-            .activity
-            .show_photo(
+        crate::util::perf::stage(
+            "send",
+            state.activity.show_photo(
                 &state.telegram,
                 q_data,
                 msg,
@@ -202,12 +231,13 @@ async fn show_work_card(
                 caption,
                 keyboard,
                 restore_signed_origin,
-            )
-            .await
+            ),
+        )
+        .await
     } else {
-        state
-            .activity
-            .show_text(
+        crate::util::perf::stage(
+            "send",
+            state.activity.show_text(
                 &state.telegram,
                 q_data,
                 msg,
@@ -215,8 +245,9 @@ async fn show_work_card(
                 caption,
                 keyboard,
                 restore_signed_origin,
-            )
-            .await
+            ),
+        )
+        .await
     };
     if let Err(err) = result {
         tracing::error!("show work card failed: {err}");
@@ -244,29 +275,32 @@ async fn show_works_empty(
             .callback
             .act_callback_data("works", &format!("{star_name}|0{src_suffix}")),
     )]];
+    let menu_button = InlineKeyboardButton::callback(t("nav_menu", &[]), encode_nav("menu", &[]));
     if !star_name.is_empty() {
         let back_payload = match back_nav {
             Some(back) => format!("{star_name}|src={back}"),
             None => star_name.to_string(),
         };
-        rows.push(vec![InlineKeyboardButton::callback(
-            t("works_back_profile", &[]),
-            state.callback.act_callback_data("favquery", &back_payload),
-        )]);
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                t("works_back_profile", &[]),
+                state.callback.act_callback_data("favquery", &back_payload),
+            ),
+            menu_button,
+        ]);
+    } else {
+        rows.push(vec![menu_button]);
     }
-    rows.push(vec![InlineKeyboardButton::callback(
-        t("nav_menu", &[]),
-        encode_nav("menu", &[]),
-    )]);
-    let text = if failed {
+    let body = if failed {
         t("works_empty_failed", &[])
     } else {
         t("works_empty", &[])
     };
+    let text = join_blocks(&[rich_title(&t("tag_works", &[])), rich_para(&body)]);
     let markup = InlineKeyboardMarkup::new(rows);
     if let Err(err) = state
         .telegram
-        .send_message(msg.chat.id, &text, None, Some(&markup), true)
+        .send_card(msg.chat.id, &text, Some(&markup))
         .await
     {
         tracing::error!("send works empty state failed: {err}");
@@ -302,6 +336,10 @@ async fn show_works(
     t: TranslateFn<'_>,
     restore_signed_origin: bool,
 ) {
+    // Best-effort typing feedback while the works list is fetched.
+    if let Some(msg) = q.message.as_ref() {
+        let _ = state.telegram.send_chat_action(msg.chat.id, "typing").await;
+    }
     let (works, failed) = load_profile_works(state, star_name).await;
     if works.is_empty() {
         show_works_empty(state, q, star_name, back_nav, t, failed).await;
@@ -350,6 +388,7 @@ async fn show_work_detail(
     };
     let back_nav = back_nav.filter(|value| !value.is_empty());
 
+    let _ = state.telegram.send_chat_action(msg.chat.id, "typing").await;
     let mut work = state.service.get_av_meta(av_id).await;
     if work.title.trim().is_empty() && work.img.trim().is_empty() {
         if let Err(err) = state
@@ -390,22 +429,26 @@ async fn show_work_detail(
         }
     }
 
-    let caption = build_work_detail(&work, t);
+    let series = state.service.get_av_series(av_id).await;
+    let caption = build_work_detail(&work, t, series.as_ref().map(|(name, _)| name.as_str()));
     let nav_suffix = back_nav
         .map(|value| format!("|src={value}"))
         .unwrap_or_default();
     let user_id = update.effective_user().map(|user| user.id);
-    let mut rows: Vec<Vec<InlineKeyboardButton>> = vec![vec![InlineKeyboardButton::callback(
-        t("search_magnet_for", &[av_id]),
-        state.callback.act_callback_data("magnet", av_id),
-    )]];
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = vec![vec![
+        InlineKeyboardButton::callback(
+            t("search_magnet_for", &[av_id]),
+            state.callback.act_callback_data("magnet", av_id),
+        )
+        .with_style("primary"),
+    ]];
     if let Some(source_url) = work_source_url(&work.url) {
         rows.push(vec![InlineKeyboardButton::url(
             t("work_open_source", &[]),
             source_url,
         )]);
     }
-    if let Some((series_name, series_id)) = state.service.get_av_series(av_id).await
+    if let Some((series_name, series_id)) = series
         && let Some(uid) = user_id
     {
         let subscribed = state.favorites.is_series_subscribed(uid, &series_id).await;
@@ -414,28 +457,30 @@ async fn show_work_detail(
         } else {
             "subseries"
         };
-        let btn_text = if subscribed {
-            t("series_unsubscribe", &[])
+        let (btn_text, btn_style) = if subscribed {
+            (t("series_unsubscribe", &[]), "danger")
         } else {
-            t("series_subscribe", &[])
+            (t("series_subscribe", &[]), "success")
         };
         let detail_payload = format!("{av_id}|{star_name}|{index}{nav_suffix}");
         let series_payload = format!("{series_id}|{series_name}|{detail_payload}");
-        rows.push(vec![InlineKeyboardButton::callback(
-            btn_text,
-            state.callback.act_callback_data(action, &series_payload),
-        )]);
+        rows.push(vec![
+            InlineKeyboardButton::callback(
+                btn_text,
+                state.callback.act_callback_data(action, &series_payload),
+            )
+            .with_style(btn_style),
+        ]);
     }
-    rows.push(vec![InlineKeyboardButton::callback(
-        t("work_back_list", &[]),
-        state
-            .callback
-            .act_callback_data("works", &format!("{star_name}|{index}{nav_suffix}")),
-    )]);
-    rows.push(vec![InlineKeyboardButton::callback(
-        t("nav_menu", &[]),
-        encode_nav("menu", &[]),
-    )]);
+    rows.push(vec![
+        InlineKeyboardButton::callback(
+            t("work_back_list", &[]),
+            state
+                .callback
+                .act_callback_data("works", &format!("{star_name}|{index}{nav_suffix}")),
+        ),
+        InlineKeyboardButton::callback(t("nav_menu", &[]), encode_nav("menu", &[])),
+    ]);
     let keyboard = InlineKeyboardMarkup::new(rows);
     let img_url = {
         let trimmed = work.img.trim();
@@ -481,9 +526,10 @@ pub async fn works_action(
         .skip(1)
         .find_map(|part| part.strip_prefix("src="))
         .filter(|value| !value.is_empty());
-    if q.message.is_none() {
+    let Some(msg) = q.message.as_ref() else {
         return;
-    }
+    };
+    let _waiting = waiting_reply(state, msg, state.service.i18n.t("works_loading", &lang)).await;
     show_works(
         state,
         update,
@@ -511,7 +557,42 @@ pub async fn workdetail_action(
     let lang = lang_for_update(state, update).await;
     let trans = make_translator(state, &lang);
     let t: TranslateFn<'_> = &trans;
+    let Some(msg) = q.message.as_ref() else {
+        return;
+    };
+    let _waiting = waiting_reply(state, msg, state.service.i18n.t("work_loading", &lang)).await;
     show_work_detail(state, update, q, payload, t, restore_signed_origin).await;
+}
+
+/// Where a series toggle callback should return after updating the subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeriesToggleTarget {
+    List,
+    Discover(i64),
+    Detail(String),
+    Legacy,
+}
+
+/// Decode the payload after `series_id|series_name|`:
+/// `list` refreshes the subscription hub, `discover:<page>` refreshes the
+/// catalog page, and anything else is the work-detail payload (possibly with
+/// `|src=...`).
+fn parse_series_toggle_target(parts: &[&str]) -> SeriesToggleTarget {
+    if parts.is_empty() {
+        return SeriesToggleTarget::Legacy;
+    }
+    let payload = parts.join("|");
+    if payload.is_empty() {
+        return SeriesToggleTarget::Legacy;
+    }
+    if payload == "list" {
+        return SeriesToggleTarget::List;
+    }
+    if let Some(raw_page) = payload.strip_prefix("discover:") {
+        let page = raw_page.trim().parse::<i64>().unwrap_or(1).max(1);
+        return SeriesToggleTarget::Discover(page);
+    }
+    SeriesToggleTarget::Detail(payload)
 }
 
 async fn series_toggle(
@@ -521,19 +602,21 @@ async fn series_toggle(
     payload: &str,
     subscribe: bool,
 ) {
-    let _ = state
-        .telegram
-        .answer_callback_query(&q.id, None, false)
-        .await;
     let lang = lang_for_update(state, update).await;
     let trans = make_translator(state, &lang);
     let t: TranslateFn<'_> = &trans;
     let Some(msg) = q.message.as_ref() else {
+        let _ = state
+            .telegram
+            .answer_callback_query(&q.id, None, false)
+            .await;
         return;
     };
     let parts: Vec<&str> = payload.split('|').collect();
-    let series_id = parts[0];
+    let series_id = parts.first().copied().unwrap_or("");
     let series_name = parts.get(1).copied().unwrap_or("");
+    let target = parse_series_toggle_target(parts.get(2..).unwrap_or(&[]));
+    let _waiting = waiting_reply(state, msg, t("action_loading", &[])).await;
     let user_id = update.effective_user().map(|user| user.id);
     let mut ok = false;
     if let Some(uid) = user_id {
@@ -547,35 +630,53 @@ async fn series_toggle(
         }
     }
     if !ok {
-        if let Err(err) = state
+        let alert = t("series_op_fail", &[]);
+        let _ = state
             .telegram
-            .send_message(msg.chat.id, &t("series_op_fail", &[]), None, None, true)
-            .await
-        {
-            tracing::error!("发送系列操作失败提示失败: {err}");
-        }
+            .answer_callback_query(&q.id, Some(alert.as_str()), true)
+            .await;
         return;
     }
-    let detail_payload = if parts.len() > 2 {
-        parts[2..].join("|")
+    let toast_key = if subscribe {
+        "series_subscribed"
     } else {
-        String::new()
+        "series_unsubscribed"
     };
-    if !detail_payload.is_empty() {
-        show_work_detail(state, update, q, &detail_payload, t, false).await;
-    } else {
-        let key = if subscribe {
-            "series_subscribed"
-        } else {
-            "series_unsubscribed"
-        };
-        let text = t(key, &[series_name]);
-        if let Err(err) = state
-            .telegram
-            .send_message(msg.chat.id, &text, None, None, true)
-            .await
-        {
-            tracing::error!("发送系列订阅结果失败: {err}");
+    let toast = t(toast_key, &[series_name]);
+    match target {
+        SeriesToggleTarget::List => {
+            let _ = state
+                .telegram
+                .answer_callback_query(&q.id, Some(toast.as_str()), false)
+                .await;
+            crate::handlers::series::refresh_series_list(state, update, q).await;
+        }
+        SeriesToggleTarget::Discover(page) => {
+            let _ = state
+                .telegram
+                .answer_callback_query(&q.id, Some(toast.as_str()), false)
+                .await;
+            crate::handlers::series::refresh_series_discover(state, update, q, page).await;
+        }
+        SeriesToggleTarget::Detail(detail_payload) => {
+            let _ = state
+                .telegram
+                .answer_callback_query(&q.id, None, false)
+                .await;
+            show_work_detail(state, update, q, &detail_payload, t, false).await;
+        }
+        SeriesToggleTarget::Legacy => {
+            let _ = state
+                .telegram
+                .answer_callback_query(&q.id, None, false)
+                .await;
+            if let Err(err) = state
+                .telegram
+                .send_message(msg.chat.id, &toast, None, None, true)
+                .await
+            {
+                tracing::error!("发送系列订阅结果失败: {err}");
+            }
         }
     }
 }
@@ -596,4 +697,106 @@ pub async fn unsubseries_action(
     payload: &str,
 ) {
     series_toggle(state, update, q, payload, false).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tf(key: &str, args: &[&str]) -> String {
+        let template = match key {
+            "tag_work" => "作品详情",
+            "work_length" => "<b>时长</b>  {} 分钟",
+            "work_score" => "<b>评分</b>  {}",
+            "work_stars" => "<b>主演</b>  {}",
+            "work_tags" => "<b>标签</b>  {}",
+            "work_series" => "<b>系列</b>  {}",
+            "work_code" => "<b>番号</b>  {}",
+            "work_released" => "<b>发售</b>  {}",
+            "work_date_unknown" => "未知日期",
+            other => other,
+        };
+        let mut out = template.to_string();
+        for arg in args {
+            if let Some(pos) = out.find("{}") {
+                out.replace_range(pos..pos + 2, arg);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn work_detail_shows_series_name_escaped_and_truncated() {
+        let work = JavBusWork {
+            id: "SIRO-5795".to_string(),
+            title: "Title".to_string(),
+            date: "2026-12-22".to_string(),
+            ..Default::default()
+        };
+        let detail = build_work_detail(&work, &tf, Some("A & <B> Series"));
+        assert!(
+            detail.contains("<b>系列</b>  A &amp; &lt;B&gt; Series"),
+            "detail={detail}"
+        );
+        let long = "系".repeat(120);
+        let truncated = build_work_detail(&work, &tf, Some(&long));
+        assert!(
+            truncated.contains(&format!("<b>系列</b>  {}", "系".repeat(80))),
+            "truncated={truncated}"
+        );
+        assert!(!truncated.contains(&"系".repeat(81)));
+        let without = build_work_detail(&work, &tf, None);
+        assert!(!without.contains("系列"));
+        let blank = build_work_detail(&work, &tf, Some("   "));
+        assert!(!blank.contains("系列"));
+    }
+
+    #[test]
+    fn series_toggle_target_parsing_keeps_list_detail_and_discover() {
+        assert_eq!(parse_series_toggle_target(&[]), SeriesToggleTarget::Legacy);
+        assert_eq!(
+            parse_series_toggle_target(&[""]),
+            SeriesToggleTarget::Legacy
+        );
+        assert_eq!(
+            parse_series_toggle_target(&["list"]),
+            SeriesToggleTarget::List
+        );
+        assert_eq!(
+            parse_series_toggle_target(&["discover:2"]),
+            SeriesToggleTarget::Discover(2)
+        );
+        assert_eq!(
+            parse_series_toggle_target(&["discover:0"]),
+            SeriesToggleTarget::Discover(1)
+        );
+        assert_eq!(
+            parse_series_toggle_target(&["discover:oops"]),
+            SeriesToggleTarget::Discover(1)
+        );
+        assert_eq!(
+            parse_series_toggle_target(&["SIRO-5795", "Actress", "0", "src=nav:page:hist:page:1"]),
+            SeriesToggleTarget::Detail("SIRO-5795|Actress|0|src=nav:page:hist:page:1".to_string())
+        );
+    }
+
+    #[test]
+    fn javdb_prefixed_series_payloads_keep_prefix_and_route_to_list_or_discover() {
+        let list_payload = "javdb:rY2v|Series & One|list";
+        let parts: Vec<&str> = list_payload.split('|').collect();
+        assert_eq!(parts[0], "javdb:rY2v");
+        assert_eq!(parts[1], "Series & One");
+        assert_eq!(
+            parse_series_toggle_target(&parts[2..]),
+            SeriesToggleTarget::List
+        );
+
+        let discover_payload = "javdb:rY2v|Series & One|discover:2";
+        let parts: Vec<&str> = discover_payload.split('|').collect();
+        assert_eq!(parts[0], "javdb:rY2v");
+        assert_eq!(
+            parse_series_toggle_target(&parts[2..]),
+            SeriesToggleTarget::Discover(2)
+        );
+    }
 }

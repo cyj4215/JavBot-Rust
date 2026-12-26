@@ -1,39 +1,42 @@
+use crate::activity::SessionForm;
 use crate::app::AppState;
-use crate::handlers::common::is_allowed;
+use crate::formatters::ui::{join_blocks, nl2br_paras, rich_para, rich_title};
+use crate::handlers::common::{
+    edit_html_or_send, is_allowed, lang_for_update, settings_view, t, tf,
+};
 use crate::navigation::encode_nav;
 use crate::services::i18n::SUPPORTED_LANGUAGES;
 use crate::telegram::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update};
 use std::sync::Arc;
 
+fn after_action_keyboard(state: &Arc<AppState>, lang: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(
+            t(state, lang, "menu_settings"),
+            encode_nav("settings", &[]),
+        ),
+        InlineKeyboardButton::callback(t(state, lang, "nav_menu"), encode_nav("menu", &[])),
+    ]])
+}
+
 pub async fn language_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, args: &[String]) {
     let Some(user) = update.effective_user() else {
         return;
     };
+    let lang = lang_for_update(state, update).await;
     if args.is_empty() {
-        let current_lang = state.favorites.get_user_language(user.id).await;
-        let supported = state.service.i18n.supported_languages();
-        let lang_name = supported
-            .get(&current_lang)
-            .cloned()
-            .unwrap_or_else(|| current_lang.clone());
-        let usage = state.service.i18n.t("lang_usage", &current_lang);
-        let keyboard = InlineKeyboardMarkup::new(vec![
-            vec![InlineKeyboardButton::callback("中文", "lang:zh_CN")],
-            vec![InlineKeyboardButton::callback("English", "lang:en_US")],
-            vec![InlineKeyboardButton::callback("日本語", "lang:ja_JP")],
-            vec![InlineKeyboardButton::callback(
-                state.service.i18n.t("nav_menu", &current_lang),
-                encode_nav("menu", &[]),
-            )],
-        ]);
-        let current_text = state
-            .service
-            .i18n
-            .tf("lang_current", &current_lang, &[&lang_name]);
-        let text = format!("🌐 {current_text}\n\n{usage}");
+        let (text, keyboard) = settings_view(state, user.id, &lang).await;
         if let Err(err) = state
-            .telegram
-            .send_message(msg.chat.id, &text, Some("HTML"), Some(&keyboard), true)
+            .activity
+            .send_replace(
+                &state.telegram,
+                msg,
+                user.id,
+                SessionForm::Rich,
+                &text,
+                None,
+                Some(&keyboard),
+            )
             .await
         {
             tracing::error!("language prompt failed: {err}");
@@ -41,32 +44,56 @@ pub async fn language_cmd(state: &Arc<AppState>, update: &Update, msg: &Message,
         return;
     }
 
-    let lang = args[0].trim().to_string();
-    if !state.service.i18n.is_supported(&lang) {
+    let requested = args[0].trim();
+    if !state.service.i18n.is_supported(requested) {
         let supported = SUPPORTED_LANGUAGES.join(", ");
-        let text = state
-            .service
-            .i18n
-            .tf("lang_invalid", "zh_CN", &[&supported]);
-        let _ = state
-            .telegram
-            .send_message(msg.chat.id, &text, None, None, true)
-            .await;
+        let text = join_blocks(&[
+            rich_title(&t(state, &lang, "settings_title")),
+            rich_para(&tf(state, &lang, "lang_invalid", &[&supported])),
+        ]);
+        let keyboard = after_action_keyboard(state, &lang);
+        if let Err(err) = state
+            .activity
+            .send_replace(
+                &state.telegram,
+                msg,
+                user.id,
+                SessionForm::Rich,
+                &text,
+                None,
+                Some(&keyboard),
+            )
+            .await
+        {
+            tracing::error!("language error prompt failed: {err}");
+        }
         return;
     }
 
-    state.favorites.set_user_language(user.id, &lang).await;
+    state.favorites.set_user_language(user.id, requested).await;
     let lang_name = state
         .service
         .i18n
         .supported_languages()
-        .get(&lang)
+        .get(requested)
         .cloned()
-        .unwrap_or_else(|| lang.clone());
-    let text = state.service.i18n.tf("lang_set", &lang, &[&lang_name]);
+        .unwrap_or_else(|| requested.to_string());
+    let text = join_blocks(&[
+        rich_title(&t(state, requested, "settings_title")),
+        nl2br_paras(&tf(state, requested, "lang_set", &[&lang_name])),
+    ]);
+    let keyboard = after_action_keyboard(state, requested);
     let _ = state
-        .telegram
-        .send_message(msg.chat.id, &text, None, None, true)
+        .activity
+        .send_replace(
+            &state.telegram,
+            msg,
+            user.id,
+            SessionForm::Rich,
+            &text,
+            None,
+            Some(&keyboard),
+        )
         .await;
 }
 
@@ -84,14 +111,13 @@ pub async fn language_callback(state: &Arc<AppState>, update: &Update, q: &Callb
         return;
     }
     let data = q.data.as_deref().unwrap_or("");
-    if !data.starts_with("lang:") {
+    let Some(lang) = data.strip_prefix("lang:") else {
         let _ = state
             .telegram
             .answer_callback_query(&q.id, None, false)
             .await;
         return;
-    }
-    let lang = &data[5..];
+    };
     if !state.service.i18n.is_supported(lang) {
         let _ = state
             .telegram
@@ -99,10 +125,6 @@ pub async fn language_callback(state: &Arc<AppState>, update: &Update, q: &Callb
             .await;
         return;
     }
-    let _ = state
-        .telegram
-        .answer_callback_query(&q.id, None, false)
-        .await;
     let Some(user) = update.effective_user() else {
         return;
     };
@@ -114,12 +136,11 @@ pub async fn language_callback(state: &Arc<AppState>, update: &Update, q: &Callb
         .cloned()
         .unwrap_or_else(|| lang.to_string());
     state.favorites.set_user_language(user.id, lang).await;
-    let text = state.service.i18n.tf("lang_set", lang, &[&lang_name]);
-    if let Err(err) = state
+    let toast = tf(state, lang, "lang_set", &[&lang_name]);
+    let _ = state
         .telegram
-        .edit_message_text(msg.chat.id, msg.message_id, &text, None, None, true)
-        .await
-    {
-        tracing::debug!("language callback edit failed: {err}");
-    }
+        .answer_callback_query(&q.id, Some(&toast), false)
+        .await;
+    let (text, keyboard) = settings_view(state, user.id, lang).await;
+    edit_html_or_send(state, msg.chat.id, msg.message_id, &text, Some(&keyboard)).await;
 }

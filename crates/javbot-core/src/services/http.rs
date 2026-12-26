@@ -1,6 +1,7 @@
 use crate::config::BotConfig;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Method};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Default timeout used for ordinary API/page requests.
@@ -202,7 +203,7 @@ impl HttpClient {
         serde_json::from_str(&resp.text).map_err(|e| format!("json parse error: {e}"))
     }
 
-    /// Fetch a URL through the system `curl` binary.
+    /// Fetch a URL through curl (preferring curl-impersonate when installed).
     ///
     /// This is used as the TLS-fingerprint fallback for Cloudflare-protected
     /// sites (JavDb). Returns `None` on non-zero exit / timeout / error.
@@ -215,11 +216,14 @@ impl HttpClient {
         use tokio::process::Command;
 
         let timeout_secs = timeout_secs.max(1);
-        let mut cmd = Command::new("curl");
+        let mut cmd = Command::new(curl_program());
         cmd.arg("-sL")
             .arg("--max-time")
             .arg(timeout_secs.to_string())
             .kill_on_drop(true);
+        if !self.proxy.trim().is_empty() {
+            cmd.arg("-x").arg(&self.proxy);
+        }
         for (key, value) in headers {
             cmd.arg("-H").arg(format!("{key}: {value}"));
         }
@@ -246,6 +250,26 @@ impl HttpClient {
         }
         Some(String::from_utf8_lossy(&output.stdout).into_owned())
     }
+}
+
+/// Prefer a curl-impersonate binary when present in PATH for browser-like TLS.
+pub fn curl_program() -> String {
+    static PROGRAM: OnceLock<String> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            for candidate in [
+                "curl-impersonate-chrome",
+                "curl-impersonate",
+                "curl_chrome116",
+            ] {
+                if std::env::split_paths(&path).any(|dir| dir.join(candidate).is_file()) {
+                    return candidate.to_string();
+                }
+            }
+            "curl".to_string()
+        })
+        .clone()
 }
 
 fn short_url(url: &str) -> String {
