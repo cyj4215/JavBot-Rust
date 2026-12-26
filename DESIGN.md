@@ -106,7 +106,7 @@ Telegram 客户端负责气泡、字体、颜色与键盘外观；这里定义�
 - **Rich Messages 的 `<code>` 不支持客户端点按复制**（`sendRichMessage` / `edit_message_rich_text` / `SessionForm::Rich` / `show_rich`）。用户要复制的字段（女优名、番号、磁力串、查询词、日志行）必须走普通 HTML：`sendMessage` + `parse_mode: HTML`（`TelegramClient::send_message` / `ActivityManager::show_text` / `SessionForm::Text` / `show_text`）或照片 caption（`sendPhoto` / `editMessageCaption`）。
 - 纯展示文字卡（主菜单、发现、收藏、搜索提示、磁力引导、帮助、设置、统计、历史、系列订阅/发现、加载/失败/空/过期状态卡）才用 Rich Messages。
 - Rich 卡片内**不要放 `<code>`** 制造可复制假象：统计表中的数值直接输出为纯文本（如 `<td>3</td>`）；命令/按钮说明里的 code 只在帮助文字中作展示用途保留。
-- 可复制字段的普通 HTML 卡片保留 `<code>`：排行榜名单、磁力摘要、每日汇总作品行、3 日报告作品行、管理健康页日志行、即时推送的磁力串、资料卡 `star_id`、作品元数据番号、收藏新作文本行、搜索「未找到」查询词。
+- 可复制字段的普通 HTML 卡片保留 `<code>`：收藏目录与收藏内搜索结果页（人名、关键词）、排行榜名单、磁力摘要、每日汇总作品行、3 日报告作品行、管理健康页日志行、即时推送的磁力串、资料卡 `star_id`、作品元数据番号、收藏新作文本行、搜索「未找到」查询词。
 
 ## 两种渲染模式
 
@@ -128,6 +128,31 @@ Telegram 客户端负责气泡、字体、颜色与键盘外观；这里定义�
 7. **统计**：`rich_table(&[(名称, 数值), ...])` 渲染 `<table bordered striped>` 两列。
 8. **编号条目**：保留 `01`/`02` 索引（`<b>01</b>  <b>名称</b>`），不要改成项目符号。
 9. **状态卡**（加载、失败、空、过期）：`<h3>` 标题 + 一句原因/状态 + 可行动按钮（重试 / 返回 / 主菜单），不用标签行。
+
+## 收藏目录与收藏内搜索（2026-12-27）
+
+「我的收藏」不再直接进入单张收藏卡轮播，而是**普通 HTML 目录页**（`nav:page:favindex:page:N:sort:X`，`/myfav` 命令与收藏页的「我的收藏」按钮都指向它；`favindex` 只用已有 `page`/`sort` 两个 nav 键）。旧 `nav:page:favlist:page:N:sort:X` 回调**完全保留**，仍是收藏卡轮播（照片卡/文本卡），其页码与目录编号共用同一份完整排序列表的全局位置。
+
+- **目录页**：普通 HTML（`show_text` / `SessionForm::Text`，含可复制 `<code>` 人名），每页 10 位（`FAV_INDEX_PAGE_SIZE = 10`），编号为全局位置（第 2 页 `11`..`20`，依此类推），按 `sort`（`date`/`name`/`recent`，非法值回退 `date`）排序后与打开收藏卡时的位置一致。
+  ```
+  <b>⭐ 我的收藏</b>
+  <i>📊 共 128 位 · 📄 第 1/13 页</i>
+
+  <b>01</b>  <code>三上悠亚</code>
+
+  ...
+
+  <i>💡 点按下方数字打开收藏卡</i>
+  ```
+  仅一页时副标题省略页码（`<i>📊 共 N 位</i>`）；条目之间留空行。页脚使用 `fav_index_hint`。越界页夹到 `1..total_pages`；空收藏走现有 `fav_empty` + 空收藏键盘。
+- **目录键盘**：5 列数字网格、最多 2 行（`01`..`10`，末页按实际条目裁剪），按钮标签就是编号，回调 `nav:page:favlist:page:<全局位置>:sort:<sort>`（直接复用旧收藏卡轮播，不做数字回复选择、不改 `ActivitySession` 的 rank 选择）；`total_pages > 1` 时分页行 `⬅️ 上一页` / `下一页 ➡️`（`nav:page:favindex:page:N:sort:<sort>`）；操作行 `🔍 搜索收藏`（`hub:favsearch`，**primary**）+ `排序 · {当前排序}`（切到下一个 sort 的第 1 页，导航无色）；底行 `← 收藏`（`hub:collection`）+ `主菜单`。
+- **收藏卡**：在原有「上一张/资料/作品/下一张」、「排序+主菜单」行之后新增一行 `⬅️ 收藏目录`（`fav_index_btn`，`nav:page:favindex:page:((position-1)/10)+1:sort:<sort>`）+ `🔍 搜索收藏`（`hub:favsearch`），取消收藏（danger）仍单独最后一行。`资料` 仍走 `favquery`，`back_nav` 仍指向 `favlist` 卡片位置。
+- **搜索提示**（`hub:favsearch`）：无收藏时直接显示现有空收藏；否则设置每用户内存 pending（180 秒 TTL，按聊天，进程内不落库）并原地替换为 **Rich** 提示卡：`<h3>🔍 搜索收藏</h3>` + `<p>`（含真实总数）+ `<footer>💡 输入后直接发送；点按「取消」退出</footer>`，键盘只有 `取消`（`hub:favsearchcancel`，清除 pending 并回到目录第 1 页 `date`）。
+- **搜索输入**：等待期间的文本由 `handlers::search::on_text` 最前面的 `favorites::handle_fav_search_text` 消费（在数字回复/番号/全局搜索之前）。**只查本地收藏**（完整排序列表 + `actress_name` / `actress_data` 里的 `aliases` 与 `nickname`，NFKC + 小写包含匹配，关键词 trim 后最多 80 字符），不触网、不写 `record_favorite_query` 搜索历史、不改统计；任何其它回调和 `/` 命令都会清除 pending。
+- **搜索结果**（普通 HTML，`show_text`，无 `<h3>/<p>/<footer>`，含 `<code>` 人名）：`<b>🔍 搜索收藏</b>` + `关键词：<code>{}</code>`（关键词先 `escape_html`）+ `<i>📊 匹配 N 位 · 📄 第 p/T 页</i>`（单页只显示 `📊 共 N 位`）+ 编号条目（结果局部编号 01.. 跨页递增）+ `<i>💡 点按下方数字打开收藏卡</i>`。数字按钮仍 5 列 2 行，但回调指向该条在**完整 date 排序列表**中的全局位置 `nav:page:favlist:page:<全局位置>:sort:date`；分页行用签名回调 `act:favfind:<query>|<page>`（`ACT_PREFIXES` 含 `favfind`，`rsplit_once('|')` 解析，可重用）；操作行 `🔄 重新搜索`（`hub:favsearch`，primary）+ `⬅️ 收藏目录`（`nav:page:favindex:page:1:sort:date`）；底行 `🌐 全网搜索`（现有 `act:search:<query>`，生成时把 `|` 替换为空格以免 `search_action` 截断）+ `主菜单`。
+- **无匹配**：同一张普通 HTML 卡只显示标题、关键词、`<i>❌ 没有找到匹配的收藏</i>`、`<i>💡 换个名字或别名再试，也可以直接全网搜索</i>`，不显示数字网格；键盘为 `🔄 重新搜索`（primary）+ `⬅️ 收藏目录`，`🌐 全网搜索` + `主菜单`。
+- **数据层**：`FavoritesManager::get_all_favorites`（`LIMIT -1`）返回完整列表与精确 `total`；目录、搜索、`favlist` 轮播、撤销定位、`/myfav` 都不受 200 条截断；`/favlatest` 仍只取最近 200 条（逐位查新作的性能保护），导出不限条数。SQLite schema 不变。
+- 新 locale key（三语同步，现 403 键）：`fav_search_title`、`fav_search_prompt`、`fav_search_prompt_hint`、`fav_search_query`、`fav_search_matches`、`fav_search_empty`、`fav_search_empty_hint`、`fav_search_again`、`fav_search_again_btn`、`fav_search_global`、`fav_index_hint`、`fav_index_btn`；`help_myfav` 三语改为「查看我的收藏目录与搜索」。
 
 ## 按钮语义
 
@@ -175,7 +200,7 @@ pub fn rich_to_basic_html(html: &str) -> String        // 降级：h3/h4→b，p
 - 回调 token 格式（`prefix:8hexkey:16hex HMAC:unix_ts`）与 `favnow`/`unfavnow` 单次消费；
 - `nav:` 明文白名单（`src,page,sort,limit`）与 `hub:` 无敏感数据快捷入口；
 - 2×2 主菜单四入口与命令集合（`/search` `/magnet` `/m` 仍解析为引导卡）；
-- 三份 locale key 集合一致（当前 391 键，新增 `bot_short_description`/`bot_description`），文案变更只改值不删 key；
+- 三份 locale key 集合一致（当前 403 键，新增收藏目录/收藏内搜索的 12 个 key 与 `bot_short_description`/`bot_description`），文案变更只改值不删 key；
 - 推送 / 每日汇总 / 3 日收藏报告的逻辑与字段上限不变；
 - 消息正文 ≤4096、照片 caption ≤1024，超限收藏卡回退文本；
 - 所有外部数据先 `escape_html` / `escape_html_attr`。
@@ -188,12 +213,12 @@ pub fn rich_to_basic_html(html: &str) -> String        // 降级：h3/h4→b，p
 - **Do** 保留 `01`/`02` 编号条目与 ` · ` 元数据分隔；同一张卡最多一块 footer。
 - **Do** 每屏最多一个 `primary`；正向动作 `success`；移除类 `danger` 单独成行；当前选中项 `disabled + success`；导航默认无色。
 - **Do** 长耗时网络操作前 `send_chat_action("typing")`，回调立即 answer。
-- **Do** 复用现有 locale key（三语均 391 键，key 集合一致）；新提示同步补三种语言并进 `services/i18n.rs` 的必需 key 测试。
+- **Do** 复用现有 locale key（三语均 403 键，key 集合一致）；新提示同步补三种语言并进 `services/i18n.rs` 的必需 key 测试。
 - **Do** 拼入 HTML 的用户/外部数据先转义；富文本块别嵌套（`rich_views_never_nest_paragraph_blocks_in_any_locale` 会抓）。
 - **Do** 照片卡片文字回退走普通 HTML 文本会话，不要把 rich 块塞进共用字符串。
 - **Do** 每张卡片标题 / 元信息标签 / 状态行前放 1 个语义 emoji（对照表见上）；三语同一 emoji，不堆叠，不用在导航按钮（返回/主菜单/翻页/排序）。
 - **Do** 含可复制字段（人名、番号、磁力串、日志、查询词）的卡片走普通 HTML；Rich 卡片内不放 `<code>` 制造复制假象（统计表数值直接纯文本）。
-- **Do** 保留主菜单 2×2、磁力入口在作品卡片/推送、社媒直接写在资料与收藏卡正文、榜单头像卡、推送/汇总/报告逻辑。
+- **Do** 保留主菜单 2×2、磁力入口在作品卡片/推送、社媒直接写在资料与收藏卡正文、榜单头像卡、推送/汇总/报告逻辑、旧 `nav:page:favlist` 收藏卡回调与收藏目录/收藏内搜索（只查本地、不触网）。
 
 ### Don't
 - **Don't** 再用 `〔 标签 〕` / `shelf_tag` / `card_header` 作为卡片头；标题就是标题。

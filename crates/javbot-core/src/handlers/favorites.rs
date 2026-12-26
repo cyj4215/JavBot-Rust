@@ -1,7 +1,9 @@
 use crate::activity::SessionForm;
 use crate::app::AppState;
 use crate::formatters::favorites::{
-    FavCardInfo, favorite_card_caption_fits, render_favorite_card, sort_favorites,
+    FavCardInfo, fav_total_pages, favorite_card_caption_fits, filter_favorites_local,
+    format_fav_search_prompt, format_fav_search_results, format_favorites_index,
+    normalize_fav_search_keyword, render_favorite_card, sort_favorites,
 };
 use crate::formatters::profile::valid_http_url;
 use crate::handlers::common::{
@@ -22,12 +24,82 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 static NAME_SPLIT: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[,;，；]+").expect("valid name split regex"));
-const FAVORITES_LIMIT: i64 = 200;
+/// `/favlatest` still queries the latest works of only the most recent 200
+/// favorites (a per-actress lookup protection); the catalogue, local search,
+/// `favlist` and undo use the complete list.
+const FAVORITES_LATEST_LIMIT: i64 = 200;
+/// Local favorites search waits this long for the keyword, then expires.
+const FAV_SEARCH_TTL: Duration = Duration::from_secs(180);
+/// Upper bound for the per-user pending map (expired entries are pruned on access).
+const FAV_SEARCH_MAX_PENDING: usize = 10_000;
 const BATCH_SIZE: usize = 10;
 const MAX_TEXT_LEN: usize = 3800;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingFavSearch {
+    chat_id: i64,
+    started: Instant,
+}
+
+static PENDING_FAV_SEARCH: LazyLock<parking_lot::Mutex<HashMap<i64, PendingFavSearch>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+/// Drop entries older than `FAV_SEARCH_TTL`.
+fn prune_pending_fav_search(pending: &mut HashMap<i64, PendingFavSearch>, now: Instant) {
+    pending.retain(|_, entry| now.saturating_duration_since(entry.started) < FAV_SEARCH_TTL);
+}
+
+/// Remove the pending favorites-search state of a user (on callbacks, commands,
+/// cancel, or after the keyword is consumed).
+pub fn clear_fav_search(user_id: i64) {
+    let mut pending = PENDING_FAV_SEARCH.lock();
+    prune_pending_fav_search(&mut pending, Instant::now());
+    pending.remove(&user_id);
+}
+
+fn set_pending_fav_search(user_id: i64, chat_id: i64) {
+    let now = Instant::now();
+    let mut pending = PENDING_FAV_SEARCH.lock();
+    prune_pending_fav_search(&mut pending, now);
+    if pending.len() >= FAV_SEARCH_MAX_PENDING && !pending.contains_key(&user_id) {
+        return;
+    }
+    pending.insert(
+        user_id,
+        PendingFavSearch {
+            chat_id,
+            started: now,
+        },
+    );
+}
+
+/// Consume a pending favorites-search state if it belongs to this user/chat and
+/// has not expired. Empty keywords are not consumed (returns `false`).
+fn take_pending_fav_search(user_id: i64, chat_id: i64) -> bool {
+    let now = Instant::now();
+    let mut pending = PENDING_FAV_SEARCH.lock();
+    prune_pending_fav_search(&mut pending, now);
+    match pending.get(&user_id) {
+        Some(entry) if entry.chat_id == chat_id => {
+            pending.remove(&user_id);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// True while the user has a live favorites-search prompt waiting for a keyword.
+pub fn has_pending_fav_search(user_id: i64) -> bool {
+    let now = Instant::now();
+    let mut pending = PENDING_FAV_SEARCH.lock();
+    prune_pending_fav_search(&mut pending, now);
+    pending.contains_key(&user_id)
+}
 
 fn parse_actress_names(query: &str) -> Vec<String> {
     NAME_SPLIT
@@ -68,7 +140,7 @@ fn favorites_menu_keyboard(state: &Arc<AppState>, lang: &str) -> InlineKeyboardM
     InlineKeyboardMarkup::new(vec![vec![
         InlineKeyboardButton::callback(
             t(state, lang, "menu_favorites"),
-            encode_nav("favlist", &[("page", "1"), ("sort", "date")]),
+            encode_nav("favindex", &[("page", "1"), ("sort", "date")]),
         ),
         InlineKeyboardButton::callback(t(state, lang, "nav_menu"), encode_nav("menu", &[])),
     ]])
@@ -399,7 +471,7 @@ pub async fn unfavorite_cmd(
     for actress_name in &actress_names {
         let mut name = actress_name.clone();
         if !state.favorites.is_favorite(user.id, &name).await {
-            let page = state.favorites.get_favorites(user.id, 100, None).await;
+            let page = state.favorites.get_all_favorites(user.id).await;
             let matched = page
                 .items
                 .iter()
@@ -629,6 +701,7 @@ async fn render_fav_card(
     msg: &Message,
     user_id: i64,
     favorites: &[FavoriteEntry],
+    total: usize,
     last_query_map: &HashMap<String, String>,
     page: i64,
     sort: &str,
@@ -637,10 +710,10 @@ async fn render_fav_card(
     undo_name: &str,
 ) {
     let sorted = sort_favorites(favorites, sort, last_query_map);
-    let total = sorted.len();
     if total == 0 {
         return;
     }
+    let total = total.min(sorted.len());
     let page = page.clamp(1, total as i64);
     let fav = sorted[(page - 1) as usize].clone();
 
@@ -814,41 +887,53 @@ pub async fn my_favorites_cmd(
     };
     let lang = lang_for_update(state, update).await;
 
-    let mut sort = "date".to_string();
-    if let Some(arg) = args.first() {
-        let lowered = arg.to_lowercase();
-        if matches!(lowered.as_str(), "date" | "name" | "recent") {
-            sort = lowered;
-        }
-    }
+    let sort = args
+        .first()
+        .map(|arg| arg.to_lowercase())
+        .filter(|lowered| matches!(lowered.as_str(), "date" | "name" | "recent"))
+        .unwrap_or_else(|| "date".to_string());
 
-    let favorites = state
-        .favorites
-        .get_favorites(user.id, FAVORITES_LIMIT, None)
-        .await
-        .items;
-    if favorites.is_empty() {
+    // `/myfav` opens the favorites index (catalogue) page 1.
+    let favorites = state.favorites.get_all_favorites(user.id).await;
+    if favorites.items.is_empty() {
         let kb = empty_favorites_markup(state, &lang);
         let text = tagged(state, &lang, "tag_favorites", &t(state, &lang, "fav_empty"));
-        reply_html(state, msg.chat.id, &text, Some(&kb)).await;
+        if let Err(err) = state
+            .activity
+            .send_replace(
+                &state.telegram,
+                msg,
+                user.id,
+                SessionForm::Text,
+                &text,
+                None,
+                Some(&kb),
+            )
+            .await
+        {
+            tracing::error!("渲染空收藏失败: {err}");
+        }
         return;
     }
-
     let last_query_map = state.favorites.get_last_query_time_map(user.id).await;
-    render_fav_card(
-        state,
-        None,
-        msg,
-        user.id,
-        &favorites,
-        &last_query_map,
-        1,
-        &sort,
-        &lang,
-        true,
-        "",
-    )
-    .await;
+    let sorted = sort_favorites(&favorites.items, &sort, &last_query_map);
+    let translator = make_translator(state, &lang);
+    let (text, _, keyboard) = format_favorites_index(&sorted, 1, &sort, &translator);
+    if let Err(err) = state
+        .activity
+        .send_replace(
+            &state.telegram,
+            msg,
+            user.id,
+            SessionForm::Text,
+            &text,
+            None,
+            Some(&keyboard),
+        )
+        .await
+    {
+        tracing::error!("渲染收藏目录失败: {err}");
+    }
 }
 
 async fn send_latest_batch(
@@ -1052,7 +1137,7 @@ pub async fn favorites_latest_cmd(
 
     let favorites = state
         .favorites
-        .get_favorites(user.id, FAVORITES_LIMIT, None)
+        .get_favorites(user.id, FAVORITES_LATEST_LIMIT, None)
         .await
         .items;
     if favorites.is_empty() {
@@ -1326,12 +1411,10 @@ async fn rerender_fav_after_unfav(
     let Some(user) = update.effective_user() else {
         return;
     };
-    let favorites = state
-        .favorites
-        .get_favorites(user.id, FAVORITES_LIMIT, None)
-        .await
-        .items;
-    if favorites.is_empty() {
+    let page_data = state.favorites.get_all_favorites(user.id).await;
+    let favorites = page_data.items;
+    let total = page_data.total.max(0) as usize;
+    if favorites.is_empty() || total == 0 {
         let kb = empty_favorites_markup(state, lang);
         let q_data = q.data.as_deref().unwrap_or("");
         let text = tagged(state, lang, "tag_favorites", &t(state, lang, "fav_empty"));
@@ -1353,14 +1436,14 @@ async fn rerender_fav_after_unfav(
         return;
     }
     let last_query_map = state.favorites.get_last_query_time_map(user.id).await;
-    let total = favorites.len() as i64;
-    let new_page = page.min(total);
+    let new_page = page.min(total as i64);
     render_fav_card(
         state,
         Some(q),
         msg,
         user.id,
         &favorites,
+        total,
         &last_query_map,
         new_page,
         sort,
@@ -1457,12 +1540,10 @@ pub async fn undo_favorite_action(
     let Some(msg) = q.message.as_ref() else {
         return;
     };
-    let favorites = state
-        .favorites
-        .get_favorites(user.id, FAVORITES_LIMIT, None)
-        .await
-        .items;
-    if favorites.is_empty() {
+    let page_data = state.favorites.get_all_favorites(user.id).await;
+    let favorites = page_data.items;
+    let total = page_data.total.max(0) as usize;
+    if favorites.is_empty() || total == 0 {
         return;
     }
     let last_query_map = state.favorites.get_last_query_time_map(user.id).await;
@@ -1478,6 +1559,7 @@ pub async fn undo_favorite_action(
         msg,
         user.id,
         &favorites,
+        total,
         &last_query_map,
         position,
         &sort,
@@ -1506,12 +1588,10 @@ pub async fn favlist_action(
         return;
     };
     let lang = lang_for_update(state, update).await;
-    let favorites = state
-        .favorites
-        .get_favorites(user.id, FAVORITES_LIMIT, None)
-        .await
-        .items;
-    if favorites.is_empty() {
+    let page_data = state.favorites.get_all_favorites(user.id).await;
+    let favorites = page_data.items;
+    let total = page_data.total.max(0) as usize;
+    if favorites.is_empty() || total == 0 {
         let kb = empty_favorites_markup(state, &lang);
         let q_data = q.data.as_deref().unwrap_or("");
         let text = tagged(state, &lang, "tag_favorites", &t(state, &lang, "fav_empty"));
@@ -1539,12 +1619,300 @@ pub async fn favlist_action(
         msg,
         user.id,
         &favorites,
+        total,
         &last_query_map,
         page,
         sort,
         &lang,
         false,
         "",
+    )
+    .await;
+}
+
+/// `/myfav` & `nav:page:favindex:page:N:sort:X`: plain-HTML favorites catalogue.
+/// The old `favlist` callback stays the card carousel; this page lists every
+/// favorite (no 200-row truncation) with copyable `<code>` names and a number
+/// grid whose buttons open the matching `favlist` card at the global position.
+pub async fn favindex_action(
+    state: &Arc<AppState>,
+    update: &Update,
+    q: &CallbackQuery,
+    page: i64,
+    sort: &str,
+) {
+    if !deny_callback(state, update, q).await {
+        return;
+    }
+    answer_callback(state, q, None, false).await;
+    let Some(user) = update.effective_user() else {
+        return;
+    };
+    let Some(msg) = q.message.as_ref() else {
+        return;
+    };
+    let lang = lang_for_update(state, update).await;
+    let q_data = q.data.as_deref().unwrap_or("");
+    render_fav_index(state, user.id, q_data, msg, page, sort, &lang).await;
+}
+
+async fn render_fav_index(
+    state: &Arc<AppState>,
+    user_id: i64,
+    q_data: &str,
+    msg: &Message,
+    page: i64,
+    sort: &str,
+    lang: &str,
+) {
+    let page_data = state.favorites.get_all_favorites(user_id).await;
+    let total = page_data.total.max(0) as usize;
+    if page_data.items.is_empty() || total == 0 {
+        let kb = empty_favorites_markup(state, lang);
+        let text = tagged(state, lang, "tag_favorites", &t(state, lang, "fav_empty"));
+        if let Err(err) = state
+            .activity
+            .show_text(
+                &state.telegram,
+                q_data,
+                msg,
+                user_id,
+                &text,
+                Some(&kb),
+                false,
+            )
+            .await
+        {
+            tracing::error!("渲染空收藏失败: {err}");
+        }
+        return;
+    }
+    let last_query_map = state.favorites.get_last_query_time_map(user_id).await;
+    let sorted = sort_favorites(&page_data.items, sort, &last_query_map);
+    let page = page.clamp(1, fav_total_pages(total) as i64) as usize;
+    let translator = make_translator(state, lang);
+    let (text, _, keyboard) = format_favorites_index(&sorted, page, sort, &translator);
+    if let Err(err) = state
+        .activity
+        .show_text(
+            &state.telegram,
+            q_data,
+            msg,
+            user_id,
+            &text,
+            Some(&keyboard),
+            false,
+        )
+        .await
+    {
+        tracing::error!("渲染收藏目录失败: {err}");
+    }
+}
+
+/// `hub:favsearch`: ask for a keyword (Rich prompt) and arm the per-user pending
+/// state. Users without favorites go straight to the empty view.
+pub async fn fav_search_start(state: &Arc<AppState>, update: &Update, q: &CallbackQuery) {
+    if !deny_callback(state, update, q).await {
+        return;
+    }
+    answer_callback(state, q, None, false).await;
+    let Some(user) = update.effective_user() else {
+        return;
+    };
+    let Some(msg) = q.message.as_ref() else {
+        return;
+    };
+    let lang = lang_for_update(state, update).await;
+    let page = state.favorites.get_favorites(user.id, 1, None).await;
+    if page.total <= 0 || page.items.is_empty() {
+        let kb = empty_favorites_markup(state, &lang);
+        let text = tagged(state, &lang, "tag_favorites", &t(state, &lang, "fav_empty"));
+        let q_data = q.data.as_deref().unwrap_or("");
+        if let Err(err) = state
+            .activity
+            .show_text(
+                &state.telegram,
+                q_data,
+                msg,
+                user.id,
+                &text,
+                Some(&kb),
+                false,
+            )
+            .await
+        {
+            tracing::error!("渲染空收藏失败: {err}");
+        }
+        return;
+    }
+    set_pending_fav_search(user.id, msg.chat.id);
+    let (text, keyboard) =
+        format_fav_search_prompt(page.total.max(0) as usize, &make_translator(state, &lang));
+    if let Err(err) = state
+        .activity
+        .show_rich(
+            &state.telegram,
+            q.data.as_deref().unwrap_or(""),
+            msg,
+            user.id,
+            &text,
+            Some(&keyboard),
+            false,
+        )
+        .await
+    {
+        tracing::error!("渲染收藏搜索提示失败: {err}");
+    }
+}
+
+/// `hub:favsearchcancel`: drop the pending keyword prompt and return to the
+/// favorites index page 1 (date sort).
+pub async fn fav_search_cancel(state: &Arc<AppState>, update: &Update, q: &CallbackQuery) {
+    if !deny_callback(state, update, q).await {
+        return;
+    }
+    answer_callback(state, q, None, false).await;
+    let Some(user) = update.effective_user() else {
+        return;
+    };
+    clear_fav_search(user.id);
+    let Some(msg) = q.message.as_ref() else {
+        return;
+    };
+    let lang = lang_for_update(state, update).await;
+    render_fav_index(
+        state,
+        user.id,
+        q.data.as_deref().unwrap_or(""),
+        msg,
+        1,
+        "date",
+        &lang,
+    )
+    .await;
+}
+
+async fn render_fav_search_results_message(
+    state: &Arc<AppState>,
+    user_id: i64,
+    q_data: &str,
+    msg: &Message,
+    query_display: &str,
+    page: i64,
+    lang: &str,
+) {
+    // Always search the complete, date-sorted favorites list so every result's
+    // global position matches the card the number button opens.
+    let page_data = state.favorites.get_all_favorites(user_id).await;
+    if page_data.items.is_empty() {
+        let kb = empty_favorites_markup(state, lang);
+        let text = tagged(state, lang, "tag_favorites", &t(state, lang, "fav_empty"));
+        if let Err(err) = state
+            .activity
+            .show_text(
+                &state.telegram,
+                q_data,
+                msg,
+                user_id,
+                &text,
+                Some(&kb),
+                false,
+            )
+            .await
+        {
+            tracing::error!("渲染空收藏失败: {err}");
+        }
+        return;
+    }
+    let last_query_map = state.favorites.get_last_query_time_map(user_id).await;
+    let sorted = sort_favorites(&page_data.items, "date", &last_query_map);
+    // The number buttons open `favlist` pages, which are sorted by `date` and
+    // derive the global position from that same sorted list, so the visible
+    // positions match the `date` order; matches are taken in that order.
+    let matches = filter_favorites_local(&sorted, query_display);
+    let translator = make_translator(state, lang);
+    let signed = |prefix: &str, payload: &str| state.callback.act_callback_data(prefix, payload);
+    let page = page.max(1) as usize;
+    let (text, _, keyboard) =
+        format_fav_search_results(query_display, &matches, page, "date", &signed, &translator);
+    if let Err(err) = state
+        .activity
+        .show_text(
+            &state.telegram,
+            q_data,
+            msg,
+            user_id,
+            &text,
+            Some(&keyboard),
+            false,
+        )
+        .await
+    {
+        tracing::error!("渲染收藏搜索结果失败: {err}");
+    }
+}
+
+/// Free-text hook called before rank numbers / AV codes / global search in
+/// `handlers::search::on_text`. Returns `true` when the text was consumed as a
+/// local favorites search keyword (no network, no query history, no stats).
+pub async fn handle_fav_search_text(
+    state: &Arc<AppState>,
+    update: &Update,
+    msg: &Message,
+    user_id: i64,
+) -> bool {
+    if !is_allowed(update, &state.config.allowed_user_ids) {
+        return false;
+    }
+    let Some(raw) = msg.text.as_deref() else {
+        return false;
+    };
+    let Some((display, _needle)) = normalize_fav_search_keyword(raw) else {
+        // An empty keyword never consumes the pending prompt.
+        return false;
+    };
+    if !take_pending_fav_search(user_id, msg.chat.id) {
+        return false;
+    }
+    let lang = lang_for_update(state, update).await;
+    tracing::debug!(user_id, "local favorites search keyword consumed");
+    render_fav_search_results_message(state, user_id, "", msg, &display, 1, &lang).await;
+    true
+}
+
+/// `act:favfind:<query>|<page>`: reuse the signed result page callback.
+pub async fn fav_find_page_action(
+    state: &Arc<AppState>,
+    update: &Update,
+    q: &CallbackQuery,
+    payload: &str,
+) {
+    if !deny_callback(state, update, q).await {
+        return;
+    }
+    answer_callback(state, q, None, false).await;
+    let Some(user) = update.effective_user() else {
+        return;
+    };
+    let Some(msg) = q.message.as_ref() else {
+        return;
+    };
+    let Some((raw_query, raw_page)) = payload.rsplit_once('|') else {
+        return;
+    };
+    let page = raw_page.trim().parse::<i64>().unwrap_or(1).max(1);
+    let Some((display, _needle)) = normalize_fav_search_keyword(raw_query) else {
+        return;
+    };
+    let lang = lang_for_update(state, update).await;
+    render_fav_search_results_message(
+        state,
+        user.id,
+        q.data.as_deref().unwrap_or(""),
+        msg,
+        &display,
+        page,
+        &lang,
     )
     .await;
 }

@@ -1,5 +1,8 @@
 use javbot_core::callback::CallbackStore;
-use javbot_core::formatters::favorites::FavCardInfo;
+use javbot_core::formatters::favorites::{
+    FavCardInfo, filter_favorites_local, format_fav_search_prompt, format_fav_search_results,
+    format_favorites_index,
+};
 use javbot_core::formatters::push::{DigestItem, format_digest};
 use javbot_core::formatters::report::{
     ReportData, ReportGroup, ReportLatest, ReportWork, format_report,
@@ -322,6 +325,103 @@ fn main() {
                 .inline_keyboard
                 .iter()
                 .map(|r| r.iter().map(|b| b.text.clone()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+
+        println!("\n================ {lang} FAVORITES INDEX ================\n");
+        // Synthetic catalogue: 23 favorites, page 2 shows global numbers 11..20.
+        let index_entries: Vec<FavoriteEntry> = (0..23)
+            .map(|idx| FavoriteEntry {
+                actress_name: format!("三上悠亜 {:02}", idx + 1),
+                created_at: Some(format!("2026-01-{:02} 10:00:00", (idx % 28) + 1)),
+                ..Default::default()
+            })
+            .collect();
+        let (fav_index_text, _, fav_index_kb) =
+            format_favorites_index(&index_entries, 2, "date", &t);
+        println!("{fav_index_text}");
+        println!(
+            "-- buttons: {:?}",
+            fav_index_kb
+                .inline_keyboard
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|b| {
+                            (
+                                b.text.clone(),
+                                b.callback_data.clone().unwrap_or_default(),
+                                b.style.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        );
+
+        println!("\n================ {lang} FAVORITES SEARCH PROMPT ================\n");
+        let (prompt_text, prompt_kb) = format_fav_search_prompt(128, &t);
+        println!("{prompt_text}");
+        println!("-- buttons: {:?}", prompt_kb.inline_keyboard);
+
+        println!("\n================ {lang} FAVORITES SEARCH ================\n");
+        // Synthetic results: matches by name/alias among the catalogue entries.
+        let search_entries: Vec<FavoriteEntry> = vec![
+            FavoriteEntry {
+                actress_name: "三上悠亜".into(),
+                ..Default::default()
+            },
+            FavoriteEntry {
+                actress_name: "河北彩花".into(),
+                actress_data: Some(serde_json::json!({
+                    "extra_info": {"aliases": ["Saika Kawakita"], "nickname": "Kawa-chan"}
+                })),
+                ..Default::default()
+            },
+            FavoriteEntry {
+                actress_name: "明日花キララ".into(),
+                ..Default::default()
+            },
+            FavoriteEntry {
+                actress_name: "三上彩".into(),
+                ..Default::default()
+            },
+        ];
+        let matches = filter_favorites_local(&search_entries, "彩");
+        // Simulated signed-callback builder (no CallbackStore dependency here).
+        let signed = |prefix: &str, payload: &str| {
+            format!("act:{prefix}:<8hexkey>:<16hexsig>:1766800000 [{payload}]")
+        };
+        let (fav_search_text, _, fav_search_kb) =
+            format_fav_search_results("彩", &matches, 1, "date", &signed, &t);
+        println!("{fav_search_text}");
+        println!(
+            "-- buttons: {:?}",
+            fav_search_kb
+                .inline_keyboard
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|b| (b.text.clone(), b.callback_data.clone().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        );
+
+        println!("\n================ {lang} FAVORITES SEARCH EMPTY ================\n");
+        let (empty_text, _, empty_kb) =
+            format_fav_search_results("zzz", &[], 1, "date", &signed, &t);
+        println!("{empty_text}");
+        println!(
+            "-- buttons: {:?}",
+            empty_kb
+                .inline_keyboard
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|b| (b.text.clone(), b.callback_data.clone().unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                })
                 .collect::<Vec<_>>()
         );
 

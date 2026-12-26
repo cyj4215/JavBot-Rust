@@ -532,6 +532,11 @@ pub async fn on_text(state: &Arc<AppState>, update: &Update, msg: &Message) {
     }
     let user_id = update.effective_user().map(|user| user.id);
     if let Some(uid) = user_id
+        && crate::handlers::favorites::handle_fav_search_text(state, update, msg, uid).await
+    {
+        return;
+    }
+    if let Some(uid) = user_id
         && let Some(number) = parse_decimal_i64(query)
         && crate::handlers::rank::select_rank_number(state, update, msg, uid, number).await
     {

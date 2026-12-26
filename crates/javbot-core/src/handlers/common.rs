@@ -350,18 +350,19 @@ pub fn collection_view(state: &Arc<AppState>, lang: &str) -> (String, InlineKeyb
         vec![
             InlineKeyboardButton::callback(
                 t(state, lang, "menu_favorites"),
-                encode_nav("favlist", &[("page", "1"), ("sort", "date")]),
+                encode_nav("favindex", &[("page", "1"), ("sort", "date")]),
             ),
             InlineKeyboardButton::callback(t(state, lang, "menu_favlatest"), "hub:favlatest"),
         ],
         vec![
+            InlineKeyboardButton::callback(t(state, lang, "fav_search_again_btn"), "hub:favsearch")
+                .with_style("primary"),
             InlineKeyboardButton::callback(t(state, lang, "menu_series"), "hub:series"),
-            InlineKeyboardButton::callback(t(state, lang, "menu_export"), "hub:exportfav"),
         ],
-        vec![InlineKeyboardButton::callback(
-            t(state, lang, "nav_menu"),
-            encode_nav("menu", &[]),
-        )],
+        vec![
+            InlineKeyboardButton::callback(t(state, lang, "menu_export"), "hub:exportfav"),
+            InlineKeyboardButton::callback(t(state, lang, "nav_menu"), encode_nav("menu", &[])),
+        ],
     ]);
     (text, keyboard)
 }
@@ -696,6 +697,7 @@ const ACT_PREFIXES: &[&str] = &[
     "rankfav",
     "unfavnow",
     "undofav",
+    "favfind",
 ];
 
 const WAITING_DELAY_SECS: f64 = 0.7;
@@ -836,6 +838,9 @@ pub async fn act_callback(state: &Arc<AppState>, update: &Update, q: &CallbackQu
         "magnet" => crate::handlers::magnet::magnet_action(state, update, q, &payload).await,
         "copymagnet" => crate::handlers::magnet::copymagnet_action(state, q, &payload).await,
         "search" => crate::handlers::search::search_action(state, update, q, &payload).await,
+        "favfind" => {
+            crate::handlers::favorites::fav_find_page_action(state, update, q, &payload).await
+        }
         _ => {}
     }
 }
@@ -865,7 +870,14 @@ pub async fn hub_callback(state: &Arc<AppState>, update: &Update, q: &CallbackQu
     }
     if !matches!(
         action,
-        "discover" | "collection" | "series" | "favlatest" | "stats" | "exportfav"
+        "discover"
+            | "collection"
+            | "series"
+            | "favlatest"
+            | "stats"
+            | "exportfav"
+            | "favsearch"
+            | "favsearchcancel"
     ) {
         let _ = state
             .telegram
@@ -908,6 +920,8 @@ pub async fn hub_callback(state: &Arc<AppState>, update: &Update, q: &CallbackQu
         "exportfav" => {
             crate::handlers::favorites::export_favorites_cmd(state, update, msg, &[]).await
         }
+        "favsearch" => crate::handlers::favorites::fav_search_start(state, update, q).await,
+        "favsearchcancel" => crate::handlers::favorites::fav_search_cancel(state, update, q).await,
         _ => {}
     }
 }
@@ -982,6 +996,14 @@ pub async fn nav_callback(state: &Arc<AppState>, update: &Update, q: &CallbackQu
                 .unwrap_or(1);
             let sort = params.get("sort").map(|s| s.as_str()).unwrap_or("date");
             crate::handlers::favorites::favlist_action(state, update, q, page_num, sort).await;
+        }
+        "favindex" => {
+            let page_num = params
+                .get("page")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(1);
+            let sort = params.get("sort").map(|s| s.as_str()).unwrap_or("date");
+            crate::handlers::favorites::favindex_action(state, update, q, page_num, sort).await;
         }
         "rank" | "rookie" => {
             let page_num = match params.get("page").and_then(|v| v.parse::<i64>().ok()) {
@@ -1059,6 +1081,11 @@ pub async fn dispatch_update(state: Arc<AppState>, update: Update) -> bool {
                 .await;
             return true;
         }
+        // Any button press leaves the "waiting for favorites search keyword" state;
+        // `hub:favsearch` sets it again right after inside its own handler.
+        if let Some(user) = update.effective_user() {
+            crate::handlers::favorites::clear_fav_search(user.id);
+        }
         let data = q.data.as_deref().unwrap_or("");
         if data.starts_with("pushmode:") {
             crate::handlers::push::push_mode_callback(&state, &update, q).await;
@@ -1118,6 +1145,9 @@ pub async fn dispatch_update(state: Arc<AppState>, update: Update) -> bool {
         return false;
     };
     if let Some((command, args)) = parse_command(text) {
+        if let Some(user) = update.effective_user() {
+            crate::handlers::favorites::clear_fav_search(user.id);
+        }
         match command.as_str() {
             "start" => start(&state, &update, msg, &args).await,
             "help" => help_cmd(&state, &update, msg, &args).await,

@@ -217,3 +217,10 @@ pub fn rich_to_basic_html(html: &str) -> String  // 降级用：h3/h4→b，p/br
 - 可复制性修正：Rich Messages 的 `<code>` 不支持点按复制；含人名、番号、磁力串、日志、查询词等可复制字段的卡片改用普通 HTML（`sendMessage(parse_mode: HTML)` / `SessionForm::Text` / `show_text` / caption），包括排行榜、磁力摘要、每日汇总、3 日收藏报告、管理健康页、资料卡/作品页/详情/收藏卡/即时推送/搜索未找到。统计表数值改为纯文本，不再用 `<code>`。
 - 照片 caption 仍为普通 HTML；仍走 Rich 的仅为纯展示文字卡（主菜单/发现/收藏/搜索输入页/磁力引导/帮助/设置/统计/历史/系列订阅/发现/状态卡）。
 - 三语 locale 仍为 391 键、key 集合一致；既有文案只加 emoji 前缀（`bot_welcome` 首句前 `👋 `、`bot_started` 前 `🚀 `、`search_no_result` 改为 `<b>❌ 未找到</b>  <code>{}</code>`、`settings_language`/`settings_push` 前缀加在 `<b>` 前、`history_empty` 两段分别 `🕘 `/`💡 `）。
+
+---
+
+## 2026-12-27 收藏目录页 + 收藏内搜索
+
+- 「我的收藏」默认改为收藏目录页（`nav:page:favindex:page:N:sort:X`，普通 HTML，`<code>` 人名可点按复制），每页 10 位、全局编号、5 列 2 行数字网格、分页、`🔍 搜索收藏`（primary）/排序循环、`← 收藏`/`主菜单`；收藏卡新增「⬅️ 收藏目录 / 🔍 搜索收藏」行，取消收藏 danger 仍单独末行；旧 `nav:page:favlist` 收藏卡轮播回调保留且不再受 200 条截断。
+- 收藏内搜索：`hub:favsearch` 发 Rich 提示（`<h3>🔍 搜索收藏</h3>` + `<p>` 含总数 + `<footer>💡 提示</footer>`，仅「取消」`hub:favsearchcancel`）；关键词在本地完整收藏的名字/别名/昵称中匹配（不触网、不写历史），结果为普通 HTML（`<code>` 人名与关键词、数字按钮指向全局 `favlist` 位置、签名 `act:favfind:<query>|<page>` 分页、`🔄 重新搜索` primary、`⬅️ 收藏目录`、`🌐 全网搜索`、`主菜单`）；空结果不显示数字网格。三语 locale 403 键，新增 12 个 key（见 `DESIGN.md`「收藏目录与收藏内搜索」）。

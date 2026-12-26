@@ -202,6 +202,18 @@ mod tests {
             "magnet_tag_subs",
             "bot_short_description",
             "bot_description",
+            "fav_search_title",
+            "fav_search_prompt",
+            "fav_search_prompt_hint",
+            "fav_search_query",
+            "fav_search_matches",
+            "fav_search_empty",
+            "fav_search_empty_hint",
+            "fav_search_again",
+            "fav_search_again_btn",
+            "fav_search_global",
+            "fav_index_hint",
+            "fav_index_btn",
         ];
         for lang in SUPPORTED_LANGUAGES {
             let locale = LOCALES.get(lang).expect("locale");

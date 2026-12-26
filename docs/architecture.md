@@ -15,15 +15,16 @@
 2. `dispatch_update` 鉴权后路由命令、自由文本和回调：
    - 命令：`start/help/language/s/rank/rookie/history/stats/fav/unfav/exportfav/myfav/favlatest/series/push/admin`；`/search`、`/magnet`、`/m` 仍可解析但只返回「磁力已移到作品卡片」引导卡，不进入磁力聚合。
    - 自由文本：数字先尝试 rank 序号；含 AV 番号只回引导卡；其余走资料搜索。磁力只在 `act:magnet`（作品详情、作品列表、新作推送、每日汇总、3 日收藏报告、收藏新作逐条回退）中执行。
-   - 回调：`pushmode:`、`lang:`、`cancel:`、`act:`（签名动作）、`nav:`（明文导航）、`hub:`（`discover` / `collection` / `series` / `favlatest` / `stats` / `exportfav` / `seriesdiscover:<page>`，均无敏感数据）、旧前缀（失效提示）。
+   - 回调：`pushmode:`、`lang:`、`cancel:`、`act:`（签名动作，含 `favfind` 收藏搜索结果分页）、`nav:`（明文导航；页名含 `favindex` 收藏目录，只用 `page`/`sort`，旧 `favlist` 收藏卡轮播保留）、`hub:`（`discover` / `collection` / `series` / `favlatest` / `stats` / `exportfav` / `seriesdiscover:<page>` / `favsearch` / `favsearchcancel`，均无敏感数据）、旧前缀（失效提示）；回调与 `/` 命令会先清除该用户的收藏搜索 pending。
 3. `ActressService` 使用 L1 `TTLCache` + L2 SQLite `SearchCacheManager`；资料查询并行聚合 JavBus 最新作品、Wiki/Wikidata、JavDb 作品/头像/别名，合并去重后渲染。
 4. 磁力查询并行聚合 JavBus/MissAV/Sukebei，不足时 JavDb 兜底；按 info-hash 去重、按标签权重/做种数排序，带每个来源/总预算和缓存/陈旧回退。
 5. 用户活动消息由 `ActivityManager` 管理：文本/图片/富文本页原地编辑或发新删旧（富文本编辑走 `editMessageText(rich_message=…)`，`is_not_modified` 视为成功，编辑失败发新删旧，发送 rich 失败降级 `sendMessage` HTML），相册/附加交付消息挂到会话随导航删除；启动时按三语设置 `setMyDescription`/`setMyShortDescription`，长耗时网络操作前 `send_chat_action("typing")`。
-6. 主菜单为 2×2 四入口（搜索女优 / 发现 / 收藏 / 设置）；发现页只放热门榜/新人榜，收藏页聚合我的收藏、收藏新作、系列订阅、导出收藏，设置页整合语言、推送、统计与帮助，搜索页带搜索历史；语言/推送按钮原地刷新设置页；收藏卡对超长 caption 自动回退为文本以守住 Telegram 1024 字符限制。
-7. 系列订阅使用 JavDb 公开系列目录（`/series?page=N`）作为选项；订阅 ID 以 `javdb:` 前缀存储，`ActressService::get_series_latest_ids` 按前缀分流 JavDb/JavBus，旧 JavBus 订阅继续有效。
-8. 资料卡与收藏卡把社媒以「平台 + 可见 handle/链接」直接写在正文；收藏卡不再生成社媒/链接按钮行。热门榜/新人榜默认附带头像照片卡与「查看资料」按钮，新人榜解析 joyu-data 的出道日与作品数。
-9. 每日汇总：outbox 汇总分支同时接受收藏与系列来源（收藏优先于系列，按 work 去重）；`format_digest` 按「收藏女优在前、系列在后」分组，输出**普通 HTML 卡片**（可复制 `<code>` 番号）：`<b>` 标题 `📬 今日新作 · N 部` + `<i>` 日期/女优数/系列数 + `01` 分组与作品行（`🎬 <code>番号</code>  📅 日期  标题`）+ `<i>` 提示，键盘为两列 `🧲 磁力 番号` 加 `⭐ 收藏`/`主菜单`；不贴原始磁力串，原始磁力只在即时通知中保留。
-10. 3 日收藏报告：每小时检查、3 天全局节流、安静时段与推送门控；对最近收藏的至多 50 位查询资料，按发送日往前 3 天（含发送日）筛出近 3 日新作，按女优分组并最多列 8 部（每女优至多 2 部）；只对入列作品与无新作时的最近作品查询 JavBus 磁力数量；其余收藏以名单点名，省略/未查到/只统计 50 位均有说明，无新作用最近作品兜底；输出**普通 HTML 卡片**（可复制 `<code>` 番号），底部固定 `🆕 收藏新作`/`⭐ 我的收藏` 与 `主菜单`。
+6. 主菜单为 2×2 四入口（搜索女优 / 发现 / 收藏 / 设置）；发现页只放热门榜/新人榜，收藏页聚合我的收藏、收藏新作、搜索收藏、系列订阅、导出收藏，设置页整合语言、推送、统计与帮助，搜索页带搜索历史；语言/推送按钮原地刷新设置页；收藏卡对超长 caption 自动回退为文本以守住 Telegram 1024 字符限制。
+7. 我的收藏默认进入收藏目录页（`nav:page:favindex:page:N:sort:X`，普通 HTML，每页 10 位、全局编号、5 列数字网格指向 `nav:page:favlist:page:<全局位置>:sort:<sort>` 收藏卡）；收藏内搜索（`hub:favsearch` → 内存 pending 180s → `on_text` 首步 `favorites::handle_fav_search_text`）只在本地完整收藏（名字/别名/昵称）匹配，不触网、不写历史；目录/搜索/`favlist`/撤销/导出不受 200 条截断，`/favlatest` 仍限最近 200 位。
+8. 系列订阅使用 JavDb 公开系列目录（`/series?page=N`）作为选项；订阅 ID 以 `javdb:` 前缀存储，`ActressService::get_series_latest_ids` 按前缀分流 JavDb/JavBus，旧 JavBus 订阅继续有效。
+9. 资料卡与收藏卡把社媒以「平台 + 可见 handle/链接」直接写在正文；收藏卡不再生成社媒/链接按钮行。热门榜/新人榜默认附带头像照片卡与「查看资料」按钮，新人榜解析 joyu-data 的出道日与作品数。
+10. 每日汇总：outbox 汇总分支同时接受收藏与系列来源（收藏优先于系列，按 work 去重）；`format_digest` 按「收藏女优在前、系列在后」分组，输出**普通 HTML 卡片**（可复制 `<code>` 番号）：`<b>` 标题 `📬 今日新作 · N 部` + `<i>` 日期/女优数/系列数 + `01` 分组与作品行（`🎬 <code>番号</code>  📅 日期  标题`）+ `<i>` 提示，键盘为两列 `🧲 磁力 番号` 加 `⭐ 收藏`/`主菜单`；不贴原始磁力串，原始磁力只在即时通知中保留。
+11. 3 日收藏报告：每小时检查、3 天全局节流、安静时段与推送门控；对最近收藏的至多 50 位查询资料，按发送日往前 3 天（含发送日）筛出近 3 日新作，按女优分组并最多列 8 部（每女优至多 2 部）；只对入列作品与无新作时的最近作品查询 JavBus 磁力数量；其余收藏以名单点名，省略/未查到/只统计 50 位均有说明，无新作用最近作品兜底；输出**普通 HTML 卡片**（可复制 `<code>` 番号），底部固定 `🆕 收藏新作`/`⭐ 我的收藏` 与 `主菜单`。
 
 ## 持久化
 

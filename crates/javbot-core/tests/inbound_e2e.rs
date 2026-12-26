@@ -185,7 +185,8 @@ impl Drop for MockTelegram {
 fn test_config(dir: &TempDir) -> BotConfig {
     BotConfig {
         token: "test-token".to_string(),
-        proxy_addr: String::new(),
+        // Fast-failing local proxy: e2e never reaches the network (offline fallbacks).
+        proxy_addr: "http://127.0.0.1:1".to_string(),
         sqlite_path: dir.path().join("javbot.db").to_string_lossy().into_owned(),
         latest_limit: 5,
         top_limit: 5,
@@ -1264,14 +1265,17 @@ async fn navigation_hubs_search_and_magnet_retirement() {
         collection,
         &[
             &[
-                ("⭐ My Favorites", "nav:page:favlist:page:1:sort:date"),
+                ("⭐ My Favorites", "nav:page:favindex:page:1:sort:date"),
                 ("🆕 New Works", "hub:favlatest"),
             ],
             &[
+                ("🔍 Search favorites", "hub:favsearch"),
                 ("📺 Series", "hub:series"),
-                ("📤 Export Favorites", "hub:exportfav"),
             ],
-            &[("Main Menu", "nav:page:menu")],
+            &[
+                ("📤 Export Favorites", "hub:exportfav"),
+                ("Main Menu", "nav:page:menu"),
+            ],
         ],
     );
 
@@ -2020,4 +2024,882 @@ async fn magnet_cards_render_rich_blocks_with_notes() {
             && !html.contains("<p>"),
         "{html}"
     );
+}
+
+// ===== favorites index + local favorites search (2026-12-27) =====
+
+/// Seed the L2 profile cache (schema 4 wrapper) for `name` so opening a
+/// favorite card resolves locally instead of scraping JavBus/Wiki/JavDb
+/// (its upstream clients are rate-limited to ~2s per call, which would make
+/// this e2e take tens of seconds; the card still renders as a text card
+/// because the synthetic profile has no avatar).
+async fn seed_local_profile(state: &Arc<AppState>, name: &str, star_name: &str) {
+    let config = &state.config;
+    let profile = json!({
+        "_cache_schema": 4,
+        "found": true,
+        "query": name,
+        "star_name": star_name,
+        "star_id": "SSIS-123",
+    });
+    assert!(
+        state
+            .search_cache
+            .set_profile(
+                &normalize_name(name),
+                star_name,
+                config.latest_limit,
+                config.top_limit,
+                config.uncensored,
+                &profile,
+                3600,
+            )
+            .await,
+        "seed profile cache for {name}"
+    );
+}
+
+async fn add_favorites(user_id: i64, state: &Arc<AppState>, count: usize) {
+    assert!(state.favorites.sync_user(user_id, None, None, None).await);
+    for idx in 0..count {
+        assert!(
+            state
+                .favorites
+                .add_favorite(user_id, &format!("Actress {idx:03}"), None, None)
+                .await
+        );
+    }
+}
+
+async fn add_random_favorite(
+    user_id: i64,
+    state: &Arc<AppState>,
+    name: &str,
+    aliases: &[&str],
+    nickname: &str,
+) {
+    let data = json!({
+        "extra_info": {
+            "aliases": aliases,
+            "nickname": nickname,
+        }
+    });
+    assert!(
+        state
+            .favorites
+            .add_favorite(user_id, name, None, Some(&data))
+            .await
+    );
+}
+
+/// Any favorite card message: plain HTML text send/edit or a photo caption.
+fn card_text_of(call: &MockCall) -> Option<String> {
+    if call.method == "sendPhoto" {
+        return call
+            .body
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+    let text = call.body.get("text").and_then(Value::as_str)?;
+    if call.body.get("rich_message").is_some() {
+        return None;
+    }
+    if call.method == "sendMessage" || call.method == "editMessageText" {
+        return Some(text.to_string());
+    }
+    None
+}
+
+fn find_card(calls: &[MockCall]) -> Option<(&MockCall, String)> {
+    calls
+        .iter()
+        .find_map(|call| card_text_of(call).map(|text| (call, text)))
+}
+
+#[tokio::test]
+async fn favorites_index_is_plain_html_with_global_number_buttons() {
+    let mock = MockTelegram::start().await;
+    let dir = TempDir::new().unwrap();
+    let state = test_state(&mock, &dir).await;
+    state.favorites.set_user_language(2401, "zh_CN").await;
+    add_favorites(2401, &state, 12).await;
+
+    // /myfav -> plain HTML catalogue page 1 (no rich blocks, copyable <code>).
+    dispatch_update(state.clone(), message_update(1, 2401, 2401, 1, "/myfav")).await;
+    let calls = mock.take();
+    assert!(
+        !has_method(&calls, "sendRichMessage"),
+        "index must be plain HTML: {calls:?}"
+    );
+    let sent = find_plain_send(&calls).expect("plain HTML index send");
+    assert_eq!(sent.body.get("parse_mode"), Some(&json!("HTML")));
+    let html = html_text(sent);
+    assert!(html.starts_with("<b>⭐ 我的收藏</b>"), "{html}");
+    assert!(html.contains("<i>📊 共 12 位 · 📄 第 1/2 页</i>"), "{html}");
+    assert!(
+        html.contains("<b>01</b>  <code>Actress 011</code>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<b>10</b>  <code>Actress 002</code>"),
+        "{html}"
+    );
+    assert!(html.contains("<i>💡 点按下方数字打开收藏卡</i>"), "{html}");
+    assert!(
+        !html.contains("<h3>") && !html.contains("<p>") && !html.contains("<footer>"),
+        "{html}"
+    );
+    let rows = button_rows(sent);
+    assert_eq!(
+        rows.len(),
+        5,
+        "2 number rows + pager + actions + bottom: {rows:?}"
+    );
+    assert_eq!(
+        rows[0],
+        vec![
+            (
+                "01".to_string(),
+                "nav:page:favlist:page:1:sort:date".to_string()
+            ),
+            (
+                "02".to_string(),
+                "nav:page:favlist:page:2:sort:date".to_string()
+            ),
+            (
+                "03".to_string(),
+                "nav:page:favlist:page:3:sort:date".to_string()
+            ),
+            (
+                "04".to_string(),
+                "nav:page:favlist:page:4:sort:date".to_string()
+            ),
+            (
+                "05".to_string(),
+                "nav:page:favlist:page:5:sort:date".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        rows[1][4],
+        (
+            "10".to_string(),
+            "nav:page:favlist:page:10:sort:date".to_string()
+        )
+    );
+    assert_eq!(
+        rows[2],
+        vec![(
+            "下一页 ➡️".to_string(),
+            "nav:page:favindex:page:2:sort:date".to_string()
+        )]
+    );
+    assert_eq!(
+        rows[3][0],
+        ("🔍 搜索收藏".to_string(), "hub:favsearch".to_string())
+    );
+    assert_eq!(
+        rows[3][1],
+        (
+            "排序 · 收藏时间".to_string(),
+            "nav:page:favindex:page:1:sort:name".to_string()
+        )
+    );
+    assert_eq!(
+        rows[4],
+        vec![
+            ("← 收藏".to_string(), "hub:collection".to_string()),
+            ("主菜单".to_string(), "nav:page:menu".to_string()),
+        ]
+    );
+    let primary_count = sent.body["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter())
+        .filter(|button| button.get("style") == Some(&json!("primary")))
+        .count();
+    assert_eq!(primary_count, 1, "exactly one primary on the index");
+    let index_msg = state
+        .activity
+        .get(2401)
+        .and_then(|s| s.message_ids.first().copied())
+        .expect("index session");
+    assert_eq!(
+        state.activity.get(2401).unwrap().form,
+        javbot_core::activity::SessionForm::Text
+    );
+
+    // Page 2 keeps global numbering 11..12 and edits in place with HTML text.
+    dispatch_update(
+        state.clone(),
+        callback_update(
+            2,
+            2401,
+            2401,
+            index_msg,
+            "nav:page:favindex:page:2:sort:date",
+            None,
+        ),
+    )
+    .await;
+    let calls = mock.take();
+    assert!(
+        !has_method(&calls, "sendRichMessage"),
+        "favindex stays plain HTML: {calls:?}"
+    );
+    let edit = find_plain_edit(&calls).expect("favindex edits in place as plain text");
+    let html = html_text(edit);
+    assert!(html.contains("<i>📊 共 12 位 · 📄 第 2/2 页</i>"), "{html}");
+    assert!(
+        html.contains("<b>11</b>  <code>Actress 001</code>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<b>12</b>  <code>Actress 000</code>"),
+        "{html}"
+    );
+    let rows = button_rows(edit);
+    assert_eq!(rows[0].len(), 2);
+    assert_eq!(
+        rows[0][0],
+        (
+            "11".to_string(),
+            "nav:page:favlist:page:11:sort:date".to_string()
+        )
+    );
+    assert_eq!(
+        rows[0][1],
+        (
+            "12".to_string(),
+            "nav:page:favlist:page:12:sort:date".to_string()
+        )
+    );
+    assert_eq!(
+        rows[1],
+        vec![(
+            "⬅️ 上一页".to_string(),
+            "nav:page:favindex:page:1:sort:date".to_string()
+        )]
+    );
+
+    // Sort button cycles the sort (date -> name) and resets to page 1.
+    dispatch_update(
+        state.clone(),
+        callback_update(
+            3,
+            2401,
+            2401,
+            index_msg,
+            "nav:page:favindex:page:1:sort:name",
+            None,
+        ),
+    )
+    .await;
+    let calls = mock.take();
+    let edit = find_plain_edit(&calls).expect("sorted index edit");
+    let html = html_text(edit);
+    // name sort: Actress 000..009 -> the first (#01) is Actress 000.
+    assert!(
+        html.contains("<b>01</b>  <code>Actress 000</code>"),
+        "{html}"
+    );
+    assert_eq!(
+        button_rows(edit)[3][1],
+        (
+            "排序 · 名称".to_string(),
+            "nav:page:favindex:page:1:sort:recent".to_string()
+        )
+    );
+
+    // Old favlist callback still opens the favorite card carousel with unfavorite.
+    // Position 1 (newest date) is Actress 011: resolve it from the local profile
+    // cache so the card renders offline without rate-limited upstream lookups.
+    seed_local_profile(&state, "Actress 011", "Actress 011").await;
+    dispatch_update(
+        state.clone(),
+        callback_update(
+            4,
+            2401,
+            2401,
+            index_msg,
+            "nav:page:favlist:page:1:sort:date",
+            None,
+        ),
+    )
+    .await;
+    let calls = mock.take();
+    let card = find_plain_send(&calls)
+        .or_else(|| find_plain_edit(&calls))
+        .expect("old favlist card renders as plain HTML");
+    let card_text = html_text(card);
+    assert!(card_text.contains("<b>👩 Actress 011</b>"), "{card_text}");
+    let card_rows = button_rows(card);
+    let last = card_rows.last().unwrap();
+    assert_eq!(last.len(), 1);
+    assert!(
+        last[0].1.starts_with("act:unfavnow:"),
+        "unfavorite button stays: {last:?}"
+    );
+}
+
+#[tokio::test]
+async fn favorites_index_and_search_cover_more_than_200_favorites() {
+    let mock = MockTelegram::start().await;
+    let dir = TempDir::new().unwrap();
+    let state = test_state(&mock, &dir).await;
+    state.favorites.set_user_language(2101, "zh_CN").await;
+    add_favorites(2101, &state, 215).await;
+    // Favorite #216 (oldest in date order -> last global position 216) with alias/nickname.
+    add_random_favorite(2101, &state, "Mikami Yua", &["Yua Chan"], "Mikamin").await;
+    // The two favorites whose cards this test opens resolve from the local
+    // profile cache (no upstream lookups, no multi-second rate-limit waits).
+    seed_local_profile(&state, "Actress 000", "Actress 000").await;
+    seed_local_profile(&state, "Actress 015", "Actress 015").await;
+
+    // /myfav: 216 entries -> 22 pages, page 1 lists 10.
+    dispatch_update(state.clone(), message_update(1, 2101, 2101, 1, "/myfav")).await;
+    let calls = mock.take();
+    let sent = find_plain_send(&calls).expect("index send");
+    let html = html_text(sent);
+    assert!(
+        html.contains("<b>01</b>  <code>Mikami Yua</code>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<i>📊 共 216 位 · 📄 第 1/22 页</i>"),
+        "{html}"
+    );
+    let index_msg = state.activity.get(2101).unwrap().message_ids[0];
+
+    // Page 22 shows entries 211..216.
+    dispatch_update(
+        state.clone(),
+        callback_update(
+            2,
+            2101,
+            2101,
+            index_msg,
+            "nav:page:favindex:page:22:sort:date",
+            None,
+        ),
+    )
+    .await;
+    let calls = mock.take();
+    let edit = find_plain_edit(&calls).expect("page 22 edit");
+    let html = html_text(edit);
+    assert!(
+        html.contains("<i>📊 共 216 位 · 📄 第 22/22 页</i>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<b>211</b>  <code>Actress 005</code>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<b>211</b>  <code>Actress 005</code>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<b>216</b>  <code>Actress 000</code>"),
+        "{html}"
+    );
+    let rows = button_rows(edit);
+    assert_eq!(rows[0].len(), 5);
+    assert_eq!(rows[0][0].0, "211");
+    assert_eq!(rows[0][0].1, "nav:page:favlist:page:211:sort:date");
+    assert_eq!(rows[0][4].0, "215");
+    assert_eq!(rows[0][4].1, "nav:page:favlist:page:215:sort:date");
+    assert_eq!(rows[1].len(), 1);
+    assert_eq!(
+        rows[1][0],
+        (
+            "216".to_string(),
+            "nav:page:favlist:page:216:sort:date".to_string()
+        )
+    );
+
+    // Out-of-range page clamps to the last page.
+    dispatch_update(
+        state.clone(),
+        callback_update(
+            3,
+            2101,
+            2101,
+            index_msg,
+            "nav:page:favindex:page:999:sort:date",
+            None,
+        ),
+    )
+    .await;
+    let calls = mock.take();
+    let html = html_text(find_plain_edit(&calls).expect("clamped edit"));
+    assert!(html.contains("第 22/22 页"), "{html}");
+
+    // Local search reaches entries beyond position 200 (alias + nickname + name).
+    dispatch_update(
+        state.clone(),
+        callback_update(4, 2101, 2101, index_msg, "hub:favsearch", None),
+    )
+    .await;
+    let calls = mock.take();
+    let prompt = find_rich_send(&calls).expect("search prompt is rich");
+    let prompt_html = rich_html(prompt);
+    assert!(
+        prompt_html.starts_with("<h3>🔍 搜索收藏</h3>"),
+        "{prompt_html}"
+    );
+    assert!(prompt_html.contains("216 位收藏"), "{prompt_html}");
+    assert_eq!(
+        button_rows(prompt),
+        vec![vec![(
+            "取消".to_string(),
+            "hub:favsearchcancel".to_string()
+        )]]
+    );
+
+    dispatch_update(state.clone(), message_update(5, 2101, 2101, 5, "MikaMIN")).await;
+    let calls = mock.take();
+    assert!(
+        !has_method(&calls, "sendRichMessage"),
+        "result is plain HTML: {calls:?}"
+    );
+    let sent = find_plain_send(&calls).unwrap_or_else(|| panic!("search result send: {calls:?}"));
+    let html = html_text(sent);
+    assert!(html.contains("<b>🔍 搜索收藏</b>"), "{html}");
+    assert!(html.contains("关键词：<code>MikaMIN</code>"), "{html}");
+    assert!(
+        html.contains("<b>01</b>  <code>Mikami Yua</code>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<h3>") && !html.contains("<p>") && !html.contains("<footer>"),
+        "{html}"
+    );
+    let rows = button_rows(sent);
+    // Local numbering starts at 01; its callback points at the entry's GLOBAL
+    // favlist position (all 216 favorites are searched, most recent date order).
+    assert_eq!(rows[0][0].0, "01");
+    assert!(
+        rows[0][0].1.starts_with("nav:page:favlist:page:"),
+        "{rows:?}"
+    );
+    let global_pos: i64 = rows[0][0]
+        .1
+        .split(':')
+        .find_map(|part| part.parse::<i64>().ok())
+        .expect("favlist page number in callback");
+    assert!((1..=216).contains(&global_pos), "{rows:?}");
+
+    // Opening the matched card works: every page beyond the old 200-row cap,
+    // including page=216 (Mikami Yua) and page=201 (Actress 015), renders the
+    // matching favorite in the 216-entry list.
+    for (page, expected_name) in [(216, "Actress 000"), (201, "Actress 015")] {
+        dispatch_update(
+            state.clone(),
+            callback_update(
+                6 + page,
+                2101,
+                2101,
+                sent_msg_id(&state, 2101),
+                &format!("nav:page:favlist:page:{page}:sort:date"),
+                None,
+            ),
+        )
+        .await;
+        let calls = mock.take();
+        let (card_call, card_text) =
+            find_card(&calls).unwrap_or_else(|| panic!("card {page} renders: {calls:?}"));
+        assert!(
+            card_text.starts_with(&format!("<b>👩 {expected_name}</b>")),
+            "{card_text}"
+        );
+        assert!(card_text.contains(&format!("{page} / 216")), "{card_text}");
+        // The card's index shortcut points to page ((page-1)/10)+1.
+        let index_page = (page - 1) / 10 + 1;
+        let card_rows = button_rows(card_call);
+        let index_btn = card_rows
+            .iter()
+            .flatten()
+            .find(|(_, data)| data.starts_with("nav:page:favindex:"))
+            .cloned()
+            .expect("index shortcut on card");
+        assert_eq!(
+            index_btn.1,
+            format!("nav:page:favindex:page:{index_page}:sort:date")
+        );
+    }
+
+    // No query history or search stats were touched by the local search.
+    assert!(
+        state
+            .favorites
+            .get_recent_favorite_queries(2101, 50)
+            .await
+            .is_empty()
+    );
+    assert_eq!(state.favorites.get_stat("total_searches").await, None);
+}
+
+fn sent_msg_id(state: &Arc<AppState>, user_id: i64) -> i64 {
+    state
+        .activity
+        .get(user_id)
+        .and_then(|s| s.message_ids.first().copied())
+        .expect("active session")
+}
+
+#[tokio::test]
+async fn favorites_search_prompt_results_empty_and_cancel_flow() {
+    let mock = MockTelegram::start().await;
+    let dir = TempDir::new().unwrap();
+    let state = test_state(&mock, &dir).await;
+    state.favorites.set_user_language(2201, "zh_CN").await;
+    add_favorites(2201, &state, 4).await;
+    add_random_favorite(2201, &state, "河北彩花", &["Saika Kawakita"], "Kawa-chan").await;
+
+    // Empty favorites: hub:favsearch goes straight to the empty view (no prompt/pending).
+    dispatch_update(
+        state.clone(),
+        callback_update(1, 2202, 2201, 50, "hub:favsearch", None),
+    )
+    .await;
+    let calls = mock.take();
+    assert!(
+        find_plain_send(&calls)
+            .or_else(|| find_plain_edit(&calls))
+            .is_some()
+    );
+    assert!(!has_method(&calls, "sendRichMessage"));
+    assert!(!javbot_core::handlers::favorites::has_pending_fav_search(
+        2202
+    ));
+
+    // hub:favsearch on the menu message -> Rich prompt with total + cancel.
+    dispatch_update(state.clone(), message_update(2, 2201, 2201, 2, "/myfav")).await;
+    let calls = mock.take();
+    let menu_msg = sent_msg_id(&state, 2201);
+    assert!(find_plain_send(&calls).is_some());
+    dispatch_update(
+        state.clone(),
+        callback_update(3, 2201, 2201, menu_msg, "hub:favsearch", None),
+    )
+    .await;
+    let calls = mock.take();
+    let prompt = find_rich_send(&calls).expect("rich prompt sent");
+    let prompt_html = rich_html(prompt);
+    assert!(
+        prompt_html.starts_with("<h3>🔍 搜索收藏</h3>"),
+        "{prompt_html}"
+    );
+    assert!(prompt_html.contains("在 5 位收藏中查找"), "{prompt_html}");
+    assert!(
+        prompt_html.contains("<footer>💡 输入后直接发送；点按「取消」退出</footer>"),
+        "{prompt_html}"
+    );
+    assert_eq!(
+        button_rows(prompt),
+        vec![vec![(
+            "取消".to_string(),
+            "hub:favsearchcancel".to_string()
+        )]]
+    );
+    assert!(javbot_core::handlers::favorites::has_pending_fav_search(
+        2201
+    ));
+
+    // Keyword matching an alias (case-insensitive) -> plain HTML result, local match.
+    dispatch_update(state.clone(), message_update(4, 2201, 2201, 4, "saika")).await;
+    let calls = mock.take();
+    assert!(
+        !has_method(&calls, "sendRichMessage"),
+        "result is plain HTML: {calls:?}"
+    );
+    let sent = find_plain_send(&calls).expect("results sent as plain HTML");
+    let html = html_text(sent);
+    assert!(html.starts_with("<b>🔍 搜索收藏</b>"), "{html}");
+    assert!(html.contains("关键词：<code>saika</code>"), "{html}");
+    assert!(html.contains("<b>01</b>  <code>河北彩花</code>"), "{html}");
+    assert!(
+        !html.contains("<h3>") && !html.contains("<p>") && !html.contains("<footer>"),
+        "{html}"
+    );
+    assert!(!javbot_core::handlers::favorites::has_pending_fav_search(
+        2201
+    ));
+    let rows = button_rows(sent);
+    // 河北彩花 is the newest favorite -> global position 1.
+    assert_eq!(
+        rows[0],
+        vec![(
+            "01".to_string(),
+            "nav:page:favlist:page:1:sort:date".to_string()
+        )]
+    );
+    let results_msg = sent_msg_id(&state, 2201);
+    // Actions: 重新搜索 (primary) + 收藏目录; 全网搜索 (act:search) + 主菜单.
+    assert_eq!(
+        rows[1],
+        vec![
+            ("🔄 重新搜索".to_string(), "hub:favsearch".to_string()),
+            (
+                "⬅️ 收藏目录".to_string(),
+                "nav:page:favindex:page:1:sort:date".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        rows[2][1],
+        ("主菜单".to_string(), "nav:page:menu".to_string())
+    );
+    assert_eq!(rows[2][0].0, "🌐 全网搜索");
+    assert!(rows[2][0].1.starts_with("act:search:"), "{rows:?}");
+    let search_token = rows[2][0].1.strip_prefix("act:").unwrap();
+    assert_eq!(
+        state
+            .callback
+            .resolve_callback("search", search_token, false)
+            .as_deref(),
+        Some("saika")
+    );
+    // No network / no history / no stats from the local search.
+    assert!(
+        state
+            .favorites
+            .get_recent_favorite_queries(2201, 50)
+            .await
+            .is_empty()
+    );
+    assert_eq!(state.favorites.get_stat("total_searches").await, None);
+
+    // Clicking the number opens the matching card (global position 1).
+    dispatch_update(
+        state.clone(),
+        callback_update(
+            5,
+            2201,
+            2201,
+            results_msg,
+            "nav:page:favlist:page:1:sort:date",
+            None,
+        ),
+    )
+    .await;
+    let calls = mock.take();
+    // A favorite card is rendered for the clicked entry (photo or text form).
+    assert!(
+        calls.iter().any(|c| matches!(
+            c.method.as_str(),
+            "sendPhoto" | "editMessageMedia" | "sendMessage" | "editMessageText"
+        )),
+        "favorite card sent: {calls:?}"
+    );
+
+    // Empty result for an unmatched keyword.
+    dispatch_update(
+        state.clone(),
+        callback_update(6, 2201, 2201, results_msg, "hub:favsearch", None),
+    )
+    .await;
+    let calls = mock.take();
+    assert!(find_rich_send(&calls).is_some());
+    dispatch_update(
+        state.clone(),
+        message_update(7, 2201, 2201, 7, "zzz<unknown>"),
+    )
+    .await;
+    let calls = mock.take();
+    let sent = find_plain_send(&calls).expect("empty result sent");
+    let html = html_text(sent);
+    assert!(html.contains("<b>🔍 搜索收藏</b>"), "{html}");
+    assert!(
+        html.contains("关键词：<code>zzz&lt;unknown&gt;</code>"),
+        "{html}"
+    );
+    assert!(html.contains("<i>❌ 没有找到匹配的收藏</i>"), "{html}");
+    assert!(
+        html.contains("<i>💡 换个名字或别名再试，也可以直接全网搜索</i>"),
+        "{html}"
+    );
+    let rows = button_rows(sent);
+    assert_eq!(rows.len(), 2, "no number grid on empty results: {rows:?}");
+    assert_eq!(
+        rows[0],
+        vec![
+            ("🔄 重新搜索".to_string(), "hub:favsearch".to_string()),
+            (
+                "⬅️ 收藏目录".to_string(),
+                "nav:page:favindex:page:1:sort:date".to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        rows[1][1],
+        ("主菜单".to_string(), "nav:page:menu".to_string())
+    );
+    assert!(rows[1][0].1.starts_with("act:search:"));
+    let empty_msg = sent_msg_id(&state, 2201);
+
+    // 重新搜索 re-enters the pending prompt; 取消 returns to the index page 1.
+    dispatch_update(
+        state.clone(),
+        callback_update(8, 2201, 2201, empty_msg, "hub:favsearch", None),
+    )
+    .await;
+    let calls = mock.take();
+    assert!(android_is_not_used_placeholder(&calls));
+    assert!(javbot_core::handlers::favorites::has_pending_fav_search(
+        2201
+    ));
+    let cancel_msg = sent_msg_id(&state, 2201);
+    dispatch_update(
+        state.clone(),
+        callback_update(9, 2201, 2201, cancel_msg, "hub:favsearchcancel", None),
+    )
+    .await;
+    let calls = mock.take();
+    assert!(!javbot_core::handlers::favorites::has_pending_fav_search(
+        2201
+    ));
+    assert!(!has_method(&calls, "sendRichMessage"));
+    let back = find_plain_send(&calls)
+        .or_else(|| find_plain_edit(&calls))
+        .expect("cancel returns to index");
+    let html = html_text(back);
+    assert!(html.starts_with("<b>⭐ 我的收藏</b>"), "{html}");
+    assert!(html.contains("共 5 位"), "{html}");
+    assert_eq!(button_rows(back)[0][0].0, "01");
+}
+
+fn android_is_not_used_placeholder(calls: &[MockCall]) -> bool {
+    calls.iter().any(|c| c.method == "sendRichMessage")
+}
+
+#[tokio::test]
+async fn favorites_search_pending_clears_on_commands_and_other_callbacks() {
+    let mock = MockTelegram::start().await;
+    let dir = TempDir::new().unwrap();
+    let state = test_state(&mock, &dir).await;
+    state.favorites.set_user_language(2301, "zh_CN").await;
+    add_favorites(2301, &state, 3).await;
+    dispatch_update(state.clone(), message_update(1, 2301, 2301, 1, "/myfav")).await;
+    let calls = mock.take();
+    let menu_msg = sent_msg_id(&state, 2301);
+    assert!(find_plain_send(&calls).is_some());
+
+    // Pending cleared by any other callback: a normal text is not a favorites search.
+    dispatch_update(
+        state.clone(),
+        callback_update(2, 2301, 2301, menu_msg, "hub:favsearch", None),
+    )
+    .await;
+    let calls = mock.take();
+    assert!(find_rich_send(&calls).is_some());
+    assert!(javbot_core::handlers::favorites::has_pending_fav_search(
+        2301
+    ));
+    dispatch_update(
+        state.clone(),
+        callback_update(3, 2301, 2301, menu_msg, "hub:collection", None),
+    )
+    .await;
+    assert!(!javbot_core::handlers::favorites::has_pending_fav_search(
+        2301
+    ));
+    let _ = mock.take();
+    // Intercept network by running the text through handle_fav_search_text only.
+    let update = message_update(4, 2301, 2301, 4, "Actress 000");
+    let msg = update.message.as_ref().unwrap();
+    assert!(
+        !javbot_core::handlers::favorites::handle_fav_search_text(&state, &update, msg, 2301).await,
+        "pending must be cleared after another callback"
+    );
+
+    // Pending cleared by any / command.
+    dispatch_update(
+        state.clone(),
+        callback_update(5, 2301, 2301, menu_msg, "hub:favsearch", None),
+    )
+    .await;
+    assert!(javbot_core::handlers::favorites::has_pending_fav_search(
+        2301
+    ));
+    let _ = mock.take();
+    dispatch_update(state.clone(), message_update(6, 2301, 2301, 6, "/help")).await;
+    let _ = mock.take();
+    assert!(!javbot_core::handlers::favorites::has_pending_fav_search(
+        2301
+    ));
+    let update = message_update(7, 2301, 2301, 7, "Actress 000");
+    let msg = update.message.as_ref().unwrap();
+    assert!(
+        !javbot_core::handlers::favorites::handle_fav_search_text(&state, &update, msg, 2301).await,
+        "pending must be cleared after a command"
+    );
+
+    // Pending is per user/chat: another user's text does not consume it, stale TTL does not match.
+    dispatch_update(
+        state.clone(),
+        callback_update(8, 2301, 2301, menu_msg, "hub:favsearch", None),
+    )
+    .await;
+    assert!(javbot_core::handlers::favorites::has_pending_fav_search(
+        2301
+    ));
+    let other = message_update(9, 2302, 2302, 9, "Actress 000");
+    assert!(
+        !javbot_core::handlers::favorites::handle_fav_search_text(
+            &state,
+            &other,
+            other.message.as_ref().unwrap(),
+            2302
+        )
+        .await
+    );
+    // A pending in another chat never matches the same user's text elsewhere.
+    let other_chat = message_update(10, 2301, 2399, 10, "Actress 000");
+    assert!(
+        !javbot_core::handlers::favorites::handle_fav_search_text(
+            &state,
+            &other_chat,
+            other_chat.message.as_ref().unwrap(),
+            2301
+        )
+        .await
+    );
+    // Original pending is still alive and consumes the keyword in the right chat.
+    let right = message_update(11, 2301, 2301, 11, "彩花");
+    assert!(
+        javbot_core::handlers::favorites::handle_fav_search_text(
+            &state,
+            &right,
+            right.message.as_ref().unwrap(),
+            2301
+        )
+        .await
+    );
+    assert!(!javbot_core::handlers::favorites::has_pending_fav_search(
+        2301
+    ));
+    // Empty keyword never consumes.
+    dispatch_update(
+        state.clone(),
+        callback_update(12, 2301, 2301, menu_msg, "hub:favsearch", None),
+    )
+    .await;
+    let blank = message_update(13, 2301, 2301, 13, "   ");
+    assert!(
+        !javbot_core::handlers::favorites::handle_fav_search_text(
+            &state,
+            &blank,
+            blank.message.as_ref().unwrap(),
+            2301
+        )
+        .await
+    );
+    assert!(javbot_core::handlers::favorites::has_pending_fav_search(
+        2301
+    ));
+    javbot_core::handlers::favorites::clear_fav_search(2301);
 }

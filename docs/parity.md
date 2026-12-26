@@ -36,7 +36,25 @@
 
 ## 已执行验证
 
-### 2026-12-26 第二轮修正：可复制性回归修复 + 语义 emoji（当前）
+### 2026-12-27：收藏目录页 + 收藏内搜索 + 移除列表 200 条截断（当前）
+
+- **功能**：
+  - 「我的收藏」默认进入**收藏目录页**（`/myfav`、`hub:collection` 的「我的收藏」按钮 → `nav:page:favindex:page:1:sort:date`；`nav:` 页名新增 `favindex`，只用已有 `page`/`sort` 键，`NAV_PARAM_KEYS` 未放宽）。普通 HTML 卡片（`show_text`，`<code>` 人名可点按复制），每页 10 位（`FAV_INDEX_PAGE_SIZE`），全局编号（第 2 页 `11..20`），5 列 2 行数字网格（按钮 `nav:page:favlist:page:<全局位置>:sort:<sort>` 直接打开旧收藏卡），分页键、`🔍 搜索收藏`（`hub:favsearch`，primary）+ `排序 · {当前排序}` 循环、`← 收藏`/`主菜单`。仅一页时副标题省略页码。
+  - 收藏卡（`formatters::favorites::build_keyboard`）保留原「上一张/资料/作品/下一张」「排序+主菜单」行，新增「⬅️ 收藏目录（`((position-1)/10)+1` 页）+ 🔍 搜索收藏」行，取消收藏 danger 仍单独末行；`favquery` 的 `back_nav` 仍指 `favlist` 卡片位置。
+  - 旧 `nav:page:favlist` 回调完全保留（仍为收藏卡轮播，照片/文本），不再受 200 条截断。
+  - **收藏内搜索**：`hub:favsearch` 在无收藏时直接显示空收藏；否则内存 pending（`LazyLock<Mutex<HashMap<i64, PendingFavSearch>>>`，180 秒 TTL，按聊天，不落库）并 `show_rich` 提示卡（`<h3>🔍 搜索收藏</h3>` + `<p>` 含总数 + `<footer>`，仅「取消」`hub:favsearchcancel`）；`dispatch_update` 收到任何回调或 `/` 命令先清 pending（`hub:favsearch` 随后重新设置）；`on_text` 最前面先调 `favorites::handle_fav_search_text`（在数字回复/番号/全局搜索之前）。只查本地：完整 date 排序列表按 `actress_name`、`actress_data` 的 `aliases`/`nickname` 做 NFKC + 小写包含匹配，关键词 trim + 最多 80 字符，不触网、不写 `record_favorite_query`、不改统计。结果为普通 HTML（`show_text`，`<code>` 人名与 `关键词：<code>{}</code>`），数字按钮按结果局部编号但回调指向完整 date 排序列表的全局 `favlist` 位置；分页用签名 `act:favfind:<query>|<page>`（`ACT_PREFIXES` 增 `favfind`，`common::act_callback` 分支 → `favorites::fav_find_page_action`，`rsplit_once('|')`）；`🌐 全网搜索` 复用 `act:search`（生成时把 `|` 替换为空格）；操作行 `🔄 重新搜索`（primary）+ `⬅️ 收藏目录`，底行 `🌐 全网搜索` + `主菜单`。无匹配卡不显示数字网格，含 `❌ 没有找到匹配的收藏` / `💡 …` 与同样的四个按钮。
+  - **数据层**：`FavoritesManager::get_all_favorites`（`get_favorites` 的 `limit <= 0` 即 SQLite `LIMIT -1`，`next_cursor` 为 `None`）返回完整列表与精确 `FavoritePage.total`；目录、搜索、`favlist` 轮播、撤销定位、`/myfav`、导出均不受 200 条截断；`/favlatest` 恢复原 200 条上限（`FAVORITES_LATEST_LIMIT`，逐位查新作的性能保护）；`db::favorites::favorite_search_meta` 读取存储快照里的别名/昵称。SQLite schema 未改。
+- **交互/界面**：`hub:collection` 键盘改为 3 行：`我的收藏/收藏新作`、`搜索收藏(primary)/系列订阅`、`导出收藏/主菜单`；新增三语 12 个 key（`fav_search_title`、`fav_search_prompt`、`fav_search_prompt_hint`、`fav_search_query`、`fav_search_matches`、`fav_search_empty`、`fav_search_empty_hint`、`fav_search_again`、`fav_search_again_btn`、`fav_search_global`、`fav_index_hint`、`fav_index_btn`），`help_myfav` 三语改为「查看我的收藏目录与搜索」；三份 locale 均 **403 键**、key 集合一致（Python 校验 + `services::i18n` 必需 key 测试）。所有用户输入/外部数据先 `escape_html`（关键词以 `escape_html` 后的 `{}` 传入 locale 模板）。
+- **文档**：`DESIGN.md` 新增「收藏目录与收藏内搜索」规格与 403 键说明；`AGENTS.md` 增加目录页/本地搜索/不截断/旧回调保留 invariants；`README.md` 功能表、命令表与交互说明；`docs/architecture.md` 回调/action 列表（`favindex`、`hub:favsearch`、`hub:favsearchcancel`、`act:favfind`）；`docs/ui-redesign-v3.md` 追加本次说明；`examples/ui_preview.rs` 三语新增目录页/搜索提示/搜索结果/空结果示例。
+- **测试**（真实运行）：
+  - `cargo fmt --all && cargo fmt --all -- --check` → 通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → 通过。
+  - `cargo test --workspace` → 204 passed, 0 failed（lib 173 + foundation 13 + inbound_e2e 18 + 0 doc tests）。新增：`db::favorites` 的 `all_favorites_returns_every_row_beyond_200_with_exact_total`、`search_meta_reads_wrapped_and_flat_snapshots`；`formatters::favorites` 的目录布局/编号/回调/5 列网格/单页无分页/转义/215 条 22 页/搜索提示/本地匹配（名字·别名·昵称·大小写·NFKC）/关键词规范化/搜索结果局部编号与全局回调/分页 `favfind`/空结果/`|` 关键词全局搜索载荷；e2e 的目录页普通 HTML 与原地编辑、215+1 条 22 页与 `favlist page=216/201` 可用、搜索提示→关键词→结果→空结果→重新搜索→取消、pending 在回调/命令/空关键词/跨用户/跨聊天后的清除、旧 `favlist` 回调与取消收藏按钮；更新收藏页键盘断言与收藏卡键盘行断言。
+  - `cargo run -q -p javbot-core --example ui_preview` → 三语输出目录页/搜索提示/搜索结果/空结果：目录与结果为普通 HTML（无 `<h3>/<p>/<footer>`，含 `<code>` 与数字按钮），提示为 Rich（`<h3>/<p>/<footer>`，仅「取消」）。
+- **偏离/未执行**：无真实 Telegram 客户端截图；`docs/ui-preview/index.html` 静态预览未重画（以 `ui_preview` 输出为准）；`act:favfind` 分页回调由 formatter 单测与 e2e（多页结果）覆盖，未做真实网络冒烟。
+
+
+### 2026-12-26 第二轮修正：可复制性回归修复 + 语义 emoji
 
 - **触发**：v3 富文本化后界面缺少语义图标，且 Rich Messages 的 `<code>` 不能点按复制（排行榜/磁力/汇总/报告/管理页已在上一任务改回普通 HTML；本任务补齐其余界面的语义 emoji 并完成全站收尾）。
 - **三语 locale（zh_CN / en_US / ja_JP 同步，均 391 键，key 集合一致，未新增/删除 key）**：

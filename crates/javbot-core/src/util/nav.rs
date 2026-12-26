@@ -2,8 +2,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::collections::HashMap;
 
 pub const NAV_PAGES: &[&str] = &[
-    "menu", "search", "profile", "works", "magnet", "favlist", "rank", "rookie", "hist", "help",
-    "settings",
+    "menu", "search", "profile", "works", "magnet", "favlist", "favindex", "rank", "rookie",
+    "hist", "help", "settings",
 ];
 pub const NAV_PARAM_KEYS: &[&str] = &["src", "page", "sort", "limit"];
 

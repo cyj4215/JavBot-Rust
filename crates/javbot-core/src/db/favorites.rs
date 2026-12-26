@@ -25,6 +25,44 @@ pub struct FavoritePage {
     pub total: i64,
 }
 
+/// Local-only search fields of a favorite, read from the stored snapshot
+/// (`actress_data.extra_info` or a flat object) without any network lookup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FavoriteSearchMeta {
+    pub aliases: Vec<String>,
+    pub nickname: String,
+}
+
+/// Extract aliases and nickname from a favorite's stored `actress_data` snapshot.
+pub fn favorite_search_meta(actress_data: Option<&Value>) -> FavoriteSearchMeta {
+    let Some(map) = actress_data.and_then(|value| match value.get("extra_info") {
+        Some(extra) if extra.is_object() => extra.as_object(),
+        _ => value.as_object(),
+    }) else {
+        return FavoriteSearchMeta::default();
+    };
+    let aliases = map
+        .get("aliases")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let nickname = map
+        .get("nickname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    FavoriteSearchMeta { aliases, nickname }
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryRecord {
     pub actress_name: String,
@@ -181,7 +219,9 @@ impl FavoritesManager {
         limit: i64,
         cursor: Option<(String, i64)>,
     ) -> FavoritePage {
-        let limit = limit.max(1);
+        // `limit <= 0` means "no limit" (SQLite `LIMIT -1`) so complete lists
+        // (favorites index, local search, favlist, undo) are never truncated.
+        let limit = if limit <= 0 { -1 } else { limit };
         let (where_sql, params_vec): (&str, Vec<SqlValue>) =
             if let Some((created_at, row_id)) = cursor {
                 (
@@ -242,7 +282,7 @@ impl FavoritesManager {
             .await;
         match result {
             Ok((total, items)) => {
-                let next_cursor = if items.len() as i64 == limit {
+                let next_cursor = if limit > 0 && items.len() as i64 == limit {
                     items
                         .last()
                         .and_then(|last| last.created_at.clone().zip(last.id))
@@ -260,6 +300,12 @@ impl FavoritesManager {
                 FavoritePage::default()
             }
         }
+    }
+
+    /// Every favorite of a user (no 200-row cap), in the same `created_at DESC, id DESC`
+    /// order as `get_favorites`, with the exact total count.
+    pub async fn get_all_favorites(&self, user_id: i64) -> FavoritePage {
+        self.get_favorites(user_id, -1, None).await
     }
 
     pub async fn is_favorite(&self, user_id: i64, actress_name: &str) -> bool {
@@ -997,7 +1043,7 @@ impl FavoritesManager {
 
     // ----- export -----
     pub async fn export_favorites(&self, user_id: i64) -> Option<String> {
-        let page = self.get_favorites(user_id, 1000, None).await;
+        let page = self.get_all_favorites(user_id).await;
         if page.items.is_empty() {
             return None;
         }
@@ -1462,5 +1508,95 @@ mod tests {
         assert_eq!(delivery.source_id, "Actress A");
         assert_eq!(delivery.source_name, "Actress A");
         assert_eq!(delivery.mode, "digest");
+    }
+
+    #[tokio::test]
+    async fn all_favorites_returns_every_row_beyond_200_with_exact_total() {
+        let (_dir, manager) = test_manager().await;
+        let user_id = 44;
+        assert!(manager.sync_user(user_id, None, None, None).await);
+        for idx in 0..215 {
+            assert!(
+                manager
+                    .add_favorite(
+                        user_id,
+                        &format!("Actress {idx:03}"),
+                        None,
+                        Some(&serde_json::json!({
+                            "extra_info": {
+                                "aliases": [format!("Alias {idx:03}")],
+                                "nickname": format!("Nick {idx:03}"),
+                            }
+                        })),
+                    )
+                    .await
+            );
+        }
+        // Other users' favorites never leak into the page.
+        assert!(manager.add_favorite(45, "Other", None, None).await);
+
+        // The default cap still applies to explicit limits.
+        let limited = manager.get_favorites(user_id, 200, None).await;
+        assert_eq!(limited.items.len(), 200);
+        assert_eq!(limited.total, 215);
+        assert!(limited.next_cursor.is_some());
+
+        // limit <= 0 is unlimited: full list + exact total, no cursor.
+        let all = manager.get_favorites(user_id, 0, None).await;
+        assert_eq!(all.items.len(), 215);
+        assert_eq!(all.total, 215);
+        assert!(all.items.iter().all(|item| item.actress_name != "Other"));
+
+        let all = manager.get_all_favorites(user_id).await;
+        assert_eq!(all.items.len(), 215);
+        assert_eq!(all.total, 215);
+        assert_eq!(all.next_cursor, None);
+        let names: HashSet<&str> = all
+            .items
+            .iter()
+            .map(|item| item.actress_name.as_str())
+            .collect();
+        assert!(names.contains("Actress 214"));
+        assert!(names.contains("Actress 200"));
+        let meta = favorite_search_meta(
+            all.items
+                .iter()
+                .find(|item| item.actress_name == "Actress 214")
+                .and_then(|item| item.actress_data.as_ref()),
+        );
+        assert_eq!(meta.aliases, vec!["Alias 214".to_string()]);
+        assert_eq!(meta.nickname, "Nick 214");
+
+        // Export is no longer capped at 1000 either.
+        let exported = manager.export_favorites(user_id).await.unwrap();
+        let parsed: Vec<Value> = serde_json::from_str(&exported).unwrap();
+        assert_eq!(parsed.len(), 215);
+    }
+
+    #[test]
+    fn search_meta_reads_wrapped_and_flat_snapshots() {
+        let wrapped = serde_json::json!({
+            "extra_info": {"aliases": ["A", "  ", 3], "nickname": " Nick "}
+        });
+        assert_eq!(
+            favorite_search_meta(Some(&wrapped)),
+            FavoriteSearchMeta {
+                aliases: vec!["A".to_string()],
+                nickname: "Nick".to_string(),
+            }
+        );
+        let flat = serde_json::json!({"aliases": ["B"], "nickname": "Flat"});
+        assert_eq!(
+            favorite_search_meta(Some(&flat)),
+            FavoriteSearchMeta {
+                aliases: vec!["B".to_string()],
+                nickname: "Flat".to_string(),
+            }
+        );
+        assert_eq!(favorite_search_meta(None), FavoriteSearchMeta::default());
+        assert_eq!(
+            favorite_search_meta(Some(&serde_json::json!("text"))),
+            FavoriteSearchMeta::default()
+        );
     }
 }
