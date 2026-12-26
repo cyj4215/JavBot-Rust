@@ -5,7 +5,7 @@ use crate::formatters::rankings::{
     RANK_MAX_ENTRIES, RANK_PAGE_SIZE, RANK_SOURCE_PAGE_SIZE, RankDisplayEntry, build_rank_keyboard,
     format_rankings, rank_last_page,
 };
-use crate::formatters::ui::{TranslateFn, join_blocks, rich_footer, rich_para, rich_title};
+use crate::formatters::ui::TranslateFn;
 use crate::handlers::common::{
     lang_for_update, make_translator, send_photo_with_fallback, waiting_reply,
 };
@@ -91,10 +91,18 @@ struct AvatarCard {
     keyboard: InlineKeyboardMarkup,
 }
 
-fn avatar_caption(rank_no: i64, name: &str, meta: Option<&str>) -> String {
+fn avatar_caption(rank_no: i64, name: &str, meta: Option<&str>, destination: &str) -> String {
     // Keep the escaped caption safely below Telegram's 1024-character limit.
     let name = take_chars(name.trim(), 80);
-    let mut caption = format!("<b>#{rank_no:02}</b>  <b>{}</b>", escape_html(&name));
+    let icon = if destination == "rookie" {
+        "🌱"
+    } else {
+        "🏆"
+    };
+    let mut caption = format!(
+        "<b>{icon} #{rank_no:02}</b>  <code>{}</code>",
+        escape_html(&name)
+    );
     if let Some(meta) = meta.map(str::trim).filter(|meta| !meta.is_empty()) {
         let meta = take_chars(meta, 80);
         caption.push_str(&format!("\n<i>{}</i>", escape_html(&meta)));
@@ -137,7 +145,7 @@ fn build_avatar_cards(
         cards.push(AvatarCard {
             rank_no,
             image_url: image_url.to_string(),
-            caption: avatar_caption(rank_no, name, entry.meta.as_deref()),
+            caption: avatar_caption(rank_no, name, entry.meta.as_deref(), destination),
             keyboard,
         });
     }
@@ -214,7 +222,7 @@ fn rank_back_nav(page: i64, limit: i64) -> String {
     )
 }
 
-/// Rich status card (error / still loading): title + one sentence + source footer.
+/// Plain HTML status card (error / still loading): title, source, then body.
 fn rank_status_text(t: TranslateFn<'_>, destination: &str, page: i64, body_key: &str) -> String {
     let title_key = if destination == "rank" {
         "rank_title"
@@ -222,22 +230,21 @@ fn rank_status_text(t: TranslateFn<'_>, destination: &str, page: i64, body_key: 
         "rookie_title"
     };
     let source = t(&format!("{destination}_source"), &[&page.to_string()]);
-    join_blocks(&[
-        rich_title(&t(title_key, &[])),
-        rich_para(&t(body_key, &[])),
-        rich_footer(&source),
-    ])
+    format!(
+        "<b>{}</b>\n<i>{source}</i>\n\n{}",
+        t(title_key, &[]),
+        t(body_key, &[])
+    )
 }
 
-/// Insert a cache/stale note as its own `<p><i>…</i></p>` block right after the
-/// card's `<h3>…</h3>` title; the rest of the card is left untouched.
+/// Insert a cache/stale note as its own `<i>…</i>` line right after the plain
+/// HTML card's `<b>…</b>` title line; the rest of the card is left untouched.
 fn insert_note_after_title(html: &str, note: &str) -> String {
-    if let Some(pos) = html.find("</h3>") {
-        let cut = pos + "</h3>".len();
-        let block = rich_para(&format!("<i>{note}</i>"));
-        return format!("{}\n\n{}{}", &html[..cut], block, &html[cut..]);
+    if let Some(pos) = html.find("</b>") {
+        let cut = pos + "</b>".len();
+        return format!("{}\n<i>{note}</i>{}", &html[..cut], &html[cut..]);
     }
-    format!("{}\n\n{html}", rich_para(&format!("<i>{note}</i>")))
+    format!("<i>{note}</i>\n{html}")
 }
 
 /// Attachment ids owned by the active page (everything after the main list
@@ -470,7 +477,7 @@ async fn send_rank_card(
             &state.telegram,
             msg,
             user.id,
-            SessionForm::Rich,
+            SessionForm::Text,
             &view.text,
             None,
             Some(&view.keyboard),
@@ -546,7 +553,7 @@ pub async fn rank_page_action(
     let q_data = q.data.as_deref().unwrap_or("");
     let updated = state
         .activity
-        .show_rich(
+        .show_text(
             &state.telegram,
             q_data,
             msg,
@@ -714,11 +721,11 @@ mod tests {
 
     fn tf(key: &str, args: &[&str]) -> String {
         let template = match key {
-            "rank_rookie_meta" => "{} 出道 · {} 部作品",
-            "rank_view_profile_btn" => "查看资料",
+            "rank_rookie_meta" => "📅 {} 出道 · 🎬 {} 部作品",
+            "rank_view_profile_btn" => "👩 查看资料",
             "menu_rank" => "热门榜",
             "menu_rookie" => "新人榜",
-            "rank_retry" => "重试",
+            "rank_retry" => "🔄 重试",
             "nav_menu" => "主菜单",
             other => other,
         };
@@ -749,7 +756,7 @@ mod tests {
         };
         assert_eq!(
             rookie_meta(&entry, &tf).as_deref(),
-            Some("12-30 出道 · 0 部作品")
+            Some("📅 12-30 出道 · 🎬 0 部作品")
         );
         let no_works = RookieEntry {
             works_count: None,
@@ -776,7 +783,10 @@ mod tests {
         assert_eq!(display.star.name, "Actress <A>");
         assert_eq!(display.star.url, "https://joyu-data.com/actress/a");
         assert_eq!(display.star.avatar, "https://img/a.jpg");
-        assert_eq!(display.meta.as_deref(), Some("2025-12-30 出道 · 3 部作品"));
+        assert_eq!(
+            display.meta.as_deref(),
+            Some("📅 2025-12-30 出道 · 🎬 3 部作品")
+        );
     }
 
     #[test]
@@ -824,28 +834,36 @@ mod tests {
     #[test]
     fn avatar_caption_formats_rank_number_and_meta() {
         assert_eq!(
-            avatar_caption(1, "Actress A", None),
-            "<b>#01</b>  <b>Actress A</b>"
+            avatar_caption(1, "Actress A", None, "rank"),
+            "<b>🏆 #01</b>  <code>Actress A</code>"
         );
         assert_eq!(
-            avatar_caption(21, "Actress <B>", Some("12-30 出道 · 0 部作品")),
-            "<b>#21</b>  <b>Actress &lt;B&gt;</b>\n<i>12-30 出道 · 0 部作品</i>"
+            avatar_caption(
+                21,
+                "Actress <B>",
+                Some("📅 12-30 出道 · 🎬 0 部作品"),
+                "rank"
+            ),
+            "<b>🏆 #21</b>  <code>Actress &lt;B&gt;</code>\n<i>📅 12-30 出道 · 🎬 0 部作品</i>"
         );
-        assert_eq!(avatar_caption(100, "Old", None), "<b>#100</b>  <b>Old</b>");
         assert_eq!(
-            avatar_caption(144, "Max", Some("  ")),
-            "<b>#144</b>  <b>Max</b>"
+            avatar_caption(100, "Old", None, "rookie"),
+            "<b>🌱 #100</b>  <code>Old</code>"
+        );
+        assert_eq!(
+            avatar_caption(144, "Max", Some("  "), "rookie"),
+            "<b>🌱 #144</b>  <code>Max</code>"
         );
         let long = "名".repeat(300);
-        let capped = avatar_caption(1, &long, Some(&long));
+        let capped = avatar_caption(1, &long, Some(&long), "rank");
         assert!(
             capped.chars().count() <= 1024,
             "caption len={}",
             capped.chars().count()
         );
-        assert!(capped.contains("<b>#01</b>"));
+        assert!(capped.contains("<b>🏆 #01</b>"));
         let hostile = "<".repeat(300);
-        let capped = avatar_caption(1, &hostile, None);
+        let capped = avatar_caption(1, &hostile, None, "rank");
         assert!(capped.chars().count() <= 1024);
         assert!(!capped.contains("<b><"));
     }
@@ -884,15 +902,15 @@ mod tests {
         assert_eq!(cards[0].image_url, "https://img/a.jpg");
         assert_eq!(
             cards[0].caption,
-            "<b>#11</b>  <b>Actress &lt;A&gt;</b>\n<i>2025-12-30 出道 · 3 部作品</i>"
+            "<b>🌱 #11</b>  <code>Actress &lt;A&gt;</code>\n<i>2025-12-30 出道 · 3 部作品</i>"
         );
         // The missing-avatar slot neither consumes the limit nor shifts rank numbers.
         assert_eq!(cards[1].rank_no, 13);
-        assert_eq!(cards[1].caption, "<b>#13</b>  <b>Actress B</b>");
+        assert_eq!(cards[1].caption, "<b>🌱 #13</b>  <code>Actress B</code>");
         assert_eq!(cards[1].image_url, "https://img/b.jpg");
 
         let button = &cards[0].keyboard.inline_keyboard[0][0];
-        assert_eq!(button.text, "查看资料");
+        assert_eq!(button.text, "👩 查看资料");
         let data = button.callback_data.as_deref().expect("callback data");
         assert!(data.starts_with("act:favquery:"));
         let token = data.strip_prefix("act:").unwrap();
@@ -912,7 +930,7 @@ mod tests {
         assert_eq!(hot[0].rank_no, 1);
         assert_eq!(
             hot[0].caption,
-            "<b>#01</b>  <b>Actress &lt;A&gt;</b>\n<i>2025-12-30 出道 · 3 部作品</i>"
+            "<b>🏆 #01</b>  <code>Actress &lt;A&gt;</code>\n<i>2025-12-30 出道 · 3 部作品</i>"
         );
         let data = hot[0].keyboard.inline_keyboard[0][0]
             .callback_data
@@ -925,40 +943,37 @@ mod tests {
     }
 
     #[test]
-    fn status_card_is_v3_rich_title_para_footer() {
+    fn status_card_is_plain_html_title_source_body() {
         let mut tf_all = |key: &str, args: &[&str]| match key {
-            "rank_title" => "热门女优排行榜".to_string(),
-            "rookie_title" => "近期出道女优".to_string(),
-            "rank_source" => format!("来源第 {} 页", args.first().unwrap_or(&"")),
-            "rookie_source" => format!("新人第 {} 页", args.first().unwrap_or(&"")),
+            "rank_title" => "🏆 热门女优排行榜".to_string(),
+            "rookie_title" => "🌱 近期出道女优".to_string(),
+            "rank_source" => format!("📄 来源第 {} 页", args.first().unwrap_or(&"")),
+            "rookie_source" => format!("📄 新人第 {} 页", args.first().unwrap_or(&"")),
             other => other.to_string(),
         };
         let t: TranslateFn<'_> = &mut tf_all;
         assert_eq!(
             rank_status_text(t, "rank", 3, "rank_error"),
-            "<h3>热门女优排行榜</h3>\n\n<p>rank_error</p>\n\n<footer>来源第 3 页</footer>"
+            "<b>🏆 热门女优排行榜</b>\n<i>📄 来源第 3 页</i>\n\nrank_error"
         );
         assert_eq!(
             rank_status_text(t, "rookie", 2, "rookie_error"),
-            "<h3>近期出道女优</h3>\n\n<p>rookie_error</p>\n\n<footer>新人第 2 页</footer>"
+            "<b>🌱 近期出道女优</b>\n<i>📄 新人第 2 页</i>\n\nrookie_error"
         );
         assert_eq!(
             rank_status_text(t, "rank", 1, "rank_still_loading"),
-            "<h3>热门女优排行榜</h3>\n\n<p>rank_still_loading</p>\n\n<footer>来源第 1 页</footer>"
+            "<b>🏆 热门女优排行榜</b>\n<i>📄 来源第 1 页</i>\n\nrank_still_loading"
         );
     }
 
     #[test]
     fn cached_note_inserts_after_title_not_before_card() {
-        let card = "<h3>热门女优排行榜</h3>\n\n<p><b>01</b>  <code>A</code></p>\n\n<footer>来源第 1 页</footer>";
+        let card = "<b>🏆 热门女优排行榜</b>\n<i>📄 来源第 1 页</i>\n\n<b>01</b>  <code>A</code>\n\n<i>💡 发送序号查看</i>\n\n<i>📄 来源第 1 页</i>";
         assert_eq!(
-            insert_note_after_title(card, "缓存提示"),
-            "<h3>热门女优排行榜</h3>\n\n<p><i>缓存提示</i></p>\n\n<p><b>01</b>  <code>A</code></p>\n\n<footer>来源第 1 页</footer>"
+            insert_note_after_title(card, "💾 缓存提示"),
+            "<b>🏆 热门女优排行榜</b>\n<i>💾 缓存提示</i>\n<i>📄 来源第 1 页</i>\n\n<b>01</b>  <code>A</code>\n\n<i>💡 发送序号查看</i>\n\n<i>📄 来源第 1 页</i>"
         );
-        assert_eq!(
-            insert_note_after_title("<p>plain</p>", "n"),
-            "<p><i>n</i></p>\n\n<p>plain</p>"
-        );
+        assert_eq!(insert_note_after_title("plain", "n"), "<i>n</i>\nplain");
     }
 
     #[test]

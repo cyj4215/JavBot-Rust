@@ -25,7 +25,7 @@ typography:
     weight: 400
   identifier:
     rich: "<code>"
-    note: "work IDs, commands, magnet strings only"
+    note: "work IDs, commands, magnet strings in plain-HTML (basic parse_mode) cards only; Rich cards must not rely on <code> for copy"
 spacing:
   block: "blank line between blocks; no horizontal rules"
   meta: " · (middle dot)"
@@ -65,15 +65,55 @@ Telegram 客户端负责气泡、字体、颜色与键盘外观；这里定义�
 - **标题先行**：每张卡片第一块就是标题。文字卡用 `<h3>`，照片 caption 用 `<b>`。不再有 `〔 标签 〕` 货架标签。
 - **三层结构**：标题 → 导语/内容 → footer 小字，动作交给 inline keyboard。
 - **一屏一卡、原地编辑**：`ActivityManager` 按会话原地 `editMessageRichText` / `editMessageCaption`，失败才发新删旧。
-- **无装饰 emoji**：不为用户数据或界面加 emoji；`01`/`02` 编号条目保留（榜单、汇总、历史、系列依赖它）。
+- **克制的语义 emoji**：每个界面标题 / 元信息标签 / 状态与结果行前只放 1 个语义 emoji（同一 emoji 三语一致；不堆叠、不用于导航按钮如返回/主菜单/翻页/排序）；`01`/`02` 编号条目保留（榜单、汇总、历史、系列依赖它）。对照表见下节。
+- **可复制性**：Rich Messages 的 `<code>` 不支持客户端点按复制，因此含人名、番号、磁力链接、日志等可复制字段的卡片必须用普通 HTML 消息；纯展示文字卡才用 Rich，Rich 卡片内不放 `<code>` 制造可复制假象。
 - **所有外部数据先转义**：拼入 HTML 的用户/外部数据先 `escape_html`，属性先 `escape_html_attr`；helper 本身不加转义。
+
+## 语义 emoji 约定（2026-12-26 第二轮）
+
+恢复旧版克制的图标前缀，但只做「语义前缀」：每条 locale 值 / 卡片标题行最多 1 个 emoji；同一 emoji 在 zh_CN / en_US / ja_JP 三语一致；已有 emoji 的 key 不重复加；不用于导航类按钮（`nav_back` / `nav_menu` / `nav_prev` / `nav_next`、`返回` / `主菜单` / 翻页 / 排序等保持纯文字）；不堆叠多个图标。
+
+| 语义 | emoji | 典型位置 |
+|---|---|---|
+| 热门/榜单 | 🏆 | `menu_rank`、`rank_title`、榜单标题 |
+| 新人 | 🌱 | `menu_rookie`、`rookie_title` |
+| 磁力 | 🧲 | `menu_magnet`、`tag_magnets`、`work_magnet_btn`、`search_magnet_for`、磁力搜索 |
+| 女优 / 资料 | 👩 | 资料卡标题行、`tag_profile`、`fav_card_profile`、`stat_profiles_viewed` |
+| 作品 / 出道 | 🎬 | `tag_works`、`tag_work`、`detail_debut`、`fav_card_works`、作品页标题行 |
+| 系列 | 📺 | `menu_series`、`tag_series`、`series_*`、`work_series` |
+| 收藏 | ⭐ | `menu_favorites`、`tag_favorites`、`fav_list_title`、`profile_favorite` |
+| 推送 / 汇总 | 📬 | `tag_push`、`tag_digest`、`push_status`、`push_title`、`push_digest_title` |
+| 报告 | 📋 | `tag_report`、`report_title`、`detail_title` |
+| 历史 | 🕘 | `menu_history`、`tag_history`、`history_title` |
+| 设置 | ⚙️ | `menu_settings`、`tag_settings`、`settings_title` |
+| 帮助 | 📖 | `menu_help`、`tag_help`、`help_title` |
+| 统计 | 📊 | `menu_stats`、`tag_stats`、`stats_title`、`stat_*`、`history_total` |
+| 搜索 | 🔍 | `menu_search_actress`、`search_*`、`push_query_btn` |
+| 番号 | 🆔 | `profile_id`、`work_code`、`magnet_av_id_label` |
+| 日期 | 📅 | `detail_active_years`、`work_released`、`fav_seg_active`、推送日期 |
+| 无结果 | ❌ | `search_no_result`、`fav_found`、`fav_no_valid` |
+| 失败 / 警告 | ⚠️ | `search_failed`、`works_empty_failed`、`series_discover_error`、`*_fail*` |
+| 提示 | 💡 | `settings_hint`、`history_hint`、`search_suggestions`、`help_intro` |
+| 重试 | 🔄 | `search_retry`、`works_retry`、`fav_latest_refresh` |
+| 成功 / 已开启 | ✅ | `profile_favorited`、`series_subscribed`、`push_enabled_msg` |
+| 关闭 / 取消订阅 | 🔕 | `series_unsubscribe`、`push_mode_off_btn`、`push_status_off` |
+| 请求中 | ⏳ | `search_loading`、`rank_loading`、`work_loading` |
+| 订阅 / 发现 | 🔔 / 🧭 | `series_subscribe` / `menu_discover`、`series_discover_btn` |
+| 其余 | 📝 📌 📐 📏 👙 🩸 🎂 📍 🌏 🏷️ 💼 🎭 🏢 📄 🎞️ 🎨 🏅 📰 🔖 🔗 💬 🗑️ 📤 🏠 🚀 👋 📈 👥 🔔 📎 | 按 key 语义（见 locale） |
+
+## 可复制性规则
+
+- **Rich Messages 的 `<code>` 不支持客户端点按复制**（`sendRichMessage` / `edit_message_rich_text` / `SessionForm::Rich` / `show_rich`）。用户要复制的字段（女优名、番号、磁力串、查询词、日志行）必须走普通 HTML：`sendMessage` + `parse_mode: HTML`（`TelegramClient::send_message` / `ActivityManager::show_text` / `SessionForm::Text` / `show_text`）或照片 caption（`sendPhoto` / `editMessageCaption`）。
+- 纯展示文字卡（主菜单、发现、收藏、搜索提示、磁力引导、帮助、设置、统计、历史、系列订阅/发现、加载/失败/空/过期状态卡）才用 Rich Messages。
+- Rich 卡片内**不要放 `<code>`** 制造可复制假象：统计表中的数值直接输出为纯文本（如 `<td>3</td>`）；命令/按钮说明里的 code 只在帮助文字中作展示用途保留。
+- 可复制字段的普通 HTML 卡片保留 `<code>`：排行榜名单、磁力摘要、每日汇总作品行、3 日报告作品行、管理健康页日志行、即时推送的磁力串、资料卡 `star_id`、作品元数据番号、收藏新作文本行、搜索「未找到」查询词。
 
 ## 两种渲染模式
 
 | 模式 | 用于 | 允许标签 | 发送方式 | 上限 |
 |---|---|---|---|---|
-| **Rich HTML** | 纯文字卡片：主菜单、发现、收藏、搜索输入页、磁力引导、帮助、设置、统计、历史、系列订阅/发现、榜单文字页、磁力列表、每日汇总、3 日报告、管理健康页、加载/失败/空/过期状态卡 | 必须显式块标签：`<h3>/<h4>/<p>/<footer>/<blockquote>/<details><summary>/<table bordered striped>/<ul>/<ol>`，行内 `<b>/<i>/<code>/<a>/<br>` 等 | `sendRichMessage`；编辑走 `editMessageText` + `rich_message`（`skip_entity_detection: true`） | 正文 ≤4096 字符（保持内部上限逻辑） |
-| **普通 HTML（照片 caption）** | 带图卡片：资料卡、作品页、作品详情、收藏卡、即时推送、榜单头像 caption；以及照片失败 / caption 超长时的文本回退 | `<b> <i> <u> <s> <code> <pre> <a> <blockquote>` | `sendPhoto` / `editMessageCaption` / `sendMessage`（`parse_mode: HTML`） | ≤1024 字符（超限回退文本） |
+| **Rich HTML（纯展示）** | 纯文字卡片：主菜单、发现、收藏、搜索输入页、磁力引导、帮助、设置、统计、历史、系列订阅/发现、加载/失败/空/过期状态卡 | 必须显式块标签：`<h3>/<h4>/<p>/<footer>/<blockquote>/<details><summary>/<table bordered striped>/<ul>/<ol>`，行内 `<b>/<i>/<a>/<br>` 等（**不放 `<code>` 供复制**） | `sendRichMessage`；编辑走 `editMessageText` + `rich_message`（`skip_entity_detection: true`） | 正文 ≤4096 字符（保持内部上限逻辑） |
+| **普通 HTML（可复制字段与照片 caption）** | 含可复制字段的卡片：排行榜文字页与头像 caption、磁力摘要、每日汇总、3 日收藏报告、管理健康页、资料卡、作品页、作品详情、收藏卡、即时推送、搜索未找到/建议、收藏新作文本行；以及照片失败 / caption 超长时的文本回退 | `<b> <i> <u> <s> <code> <pre> <a> <blockquote>` | `sendMessage(parse_mode: HTML)` / `sendPhoto` / `editMessageCaption` | ≤4096（文本）/ ≤1024 字符（caption，超限回退文本） |
 
 富文本里**裸换行会被当空白处理**，所以块与块之间必须用块标签，行内换行用 `<br>`/`<p>`；不要把富文本块塞进被 photo 和 text 共用的字符串。发送失败时 `send_card` / `ActivityManager` 用 `rich_to_basic_html` 把富文本降级为普通 HTML 再 `sendMessage`（不丢消息）。
 
@@ -83,7 +123,7 @@ Telegram 客户端负责气泡、字体、颜色与键盘外观；这里定义�
 2. **导语**：一句说明或提示，`rich_para(&format!("<i>{hint}</i>"))`。
 3. **内容**：事实、条目、表格；分节用 `rich_heading` → `<h4>` 或每节独立 `<p>`。
 4. **footer**：来源、时间、页码、补充提示放 `rich_footer`（`<footer>`）；每卡最多一块，放最后。
-5. **动作键盘**：动作全部放 inline keyboard；正文 `<code>` 只用于番号、命令、磁力串。
+5. **动作键盘**：动作全部放 inline keyboard；正文 `<code>` 只用于普通 HTML 卡片里的可复制字段（番号、磁力串、日志、查询词）；Rich 卡片不放 `<code>`。
 6. **长内容折叠**：帮助命令分组用 `rich_details(summary, body, open)`；查询组（`query`）默认展开，其余收起。
 7. **统计**：`rich_table(&[(名称, 数值), ...])` 渲染 `<table bordered striped>` 两列。
 8. **编号条目**：保留 `01`/`02` 索引（`<b>01</b>  <b>名称</b>`），不要改成项目符号。
@@ -148,14 +188,18 @@ pub fn rich_to_basic_html(html: &str) -> String        // 降级：h3/h4→b，p
 - **Do** 保留 `01`/`02` 编号条目与 ` · ` 元数据分隔；同一张卡最多一块 footer。
 - **Do** 每屏最多一个 `primary`；正向动作 `success`；移除类 `danger` 单独成行；当前选中项 `disabled + success`；导航默认无色。
 - **Do** 长耗时网络操作前 `send_chat_action("typing")`，回调立即 answer。
-- **Do** 复用现有 locale key；新提示同步补三种语言并进 `services/i18n.rs` 的必需 key 测试。
+- **Do** 复用现有 locale key（三语均 391 键，key 集合一致）；新提示同步补三种语言并进 `services/i18n.rs` 的必需 key 测试。
 - **Do** 拼入 HTML 的用户/外部数据先转义；富文本块别嵌套（`rich_views_never_nest_paragraph_blocks_in_any_locale` 会抓）。
 - **Do** 照片卡片文字回退走普通 HTML 文本会话，不要把 rich 块塞进共用字符串。
-- **Do** 对外部数据不做装饰 emoji；图标一律不用，颜色让头像/封面承担。
+- **Do** 每张卡片标题 / 元信息标签 / 状态行前放 1 个语义 emoji（对照表见上）；三语同一 emoji，不堆叠，不用在导航按钮（返回/主菜单/翻页/排序）。
+- **Do** 含可复制字段（人名、番号、磁力串、日志、查询词）的卡片走普通 HTML；Rich 卡片内不放 `<code>` 制造复制假象（统计表数值直接纯文本）。
 - **Do** 保留主菜单 2×2、磁力入口在作品卡片/推送、社媒直接写在资料与收藏卡正文、榜单头像卡、推送/汇总/报告逻辑。
 
 ### Don't
 - **Don't** 再用 `〔 标签 〕` / `shelf_tag` / `card_header` 作为卡片头；标题就是标题。
+- **Don't** 在 Rich Messages 卡片里放 `<code>` 用于可复制数据；可复制字段必须走普通 HTML `sendMessage` / `SessionForm::Text` / caption。
+- **Don't** 给导航按钮（返回、主菜单、翻页、排序）加 emoji 前缀；emoji 只作标题与元信息的语义前缀。
+- **Don't** 三语使用不同 emoji，或同一 key 重复堆叠 emoji。
 - **Don't** 在富文本里用裸 `\n` 分行或塞进 `<h3>`/`<p>` 之外的裸文本块。
 - **Don't** 给画面加自定义字体、颜色或 CSS 效果；按钮颜色只用 `style` 的三个合法值与 `disabled`。
 - **Don't** 每行按钮都上色，或让 danger 按钮和别的按钮挤在同一行。

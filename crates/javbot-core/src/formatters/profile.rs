@@ -210,15 +210,16 @@ pub fn format_profile(
 
     let star_name = esc(profile.star_name.as_deref());
     let star_id = esc(profile.star_id.as_deref());
-    let title_name = if star_name.is_empty() {
-        t("profile_title", &[])
+    // Title-first: an emoji-prefixed `<b>` line; `profile_title` already carries 👩.
+    let title_line = if star_name.is_empty() {
+        format!("<b>{}</b>", t("profile_title", &[]))
     } else {
-        star_name.clone()
+        format!("<b>👩 {star_name}</b>")
     };
-    let mut lines = vec![format!("<b>{title_name}</b>")];
+    let mut lines = vec![title_line];
     if !star_id.is_empty() {
         lines.push(format!(
-            "<b>{}</b>  <code>{}</code>",
+            "{}  <code>{}</code>",
             t("profile_id", &[]),
             star_id
         ));
@@ -347,7 +348,7 @@ mod tests {
         let template = match key {
             "tag_search" => "搜索",
             "tag_profile" => "女优档案",
-            "search_no_result" => "未找到 {}",
+            "search_no_result" => "<b>❌ 未找到</b>  <code>{}</code>",
             "search_suggestions" => "建议",
             "search_click_button" => "点击按钮",
             "search_try_full_name" => "尝试全名",
@@ -355,7 +356,7 @@ mod tests {
             "nav_menu" => "菜单",
             "nav_back" => "返回",
             "profile_title" => "女优",
-            "profile_id" => "编号：",
+            "profile_id" => "🆔 编号",
             "profile_match" => "匹配：",
             "profile_wiki" => "维基",
             "profile_catalog" => "目录",
@@ -393,7 +394,10 @@ mod tests {
             &store,
             &t,
         );
-        assert!(text.starts_with("未找到 &lt;query&gt;"), "{text}");
+        assert!(
+            text.starts_with("<b>❌ 未找到</b>  <code>&lt;query&gt;</code>"),
+            "{text}"
+        );
         assert!(!text.contains("〔"), "{text}");
         assert!(text.contains("<b>建议</b>"));
         assert!(text.ends_with("点击按钮"));
@@ -450,9 +454,9 @@ mod tests {
             &store,
             &t,
         );
-        assert!(text.starts_with("<b>TestActress</b>"), "{text}");
+        assert!(text.starts_with("<b>👩 TestActress</b>"), "{text}");
         assert!(!text.contains("〔"), "{text}");
-        assert!(text.contains("<b>编号：</b>  <code>SSIS-123</code>"));
+        assert!(text.contains("🆔 编号  <code>SSIS-123</code>"), "{text}");
         assert!(text.contains(
             "<b>相关链接</b>\n<a href=\"https://wiki.test/a\">维基 · Test &lt;Title&gt;</a> · <a href=\"https://catalog.test/a\">目录</a>"
         ));
@@ -521,7 +525,7 @@ mod tests {
             &store,
             &t,
         );
-        assert!(text.starts_with("<b>TestActress</b>"), "{text}");
+        assert!(text.starts_with("<b>👩 TestActress</b>"), "{text}");
         let markup = markup.unwrap();
         assert_eq!(
             markup.inline_keyboard[0][0].style.as_deref(),

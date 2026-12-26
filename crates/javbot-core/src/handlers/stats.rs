@@ -32,7 +32,9 @@ pub async fn stats_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, _a
             .iter()
             .map(|(stat_key, label_key)| {
                 let value = stats.get(*stat_key).copied().unwrap_or(0);
-                (t(label_key, &[]), format!("<code>{value}</code>"))
+                // Rich messages do not support tap-to-copy on `<code>`;
+                // render the plain value so no false affordance is shown.
+                (t(label_key, &[]), value.to_string())
             })
             .collect();
         join_blocks(&[

@@ -358,7 +358,7 @@ pub async fn check_and_send_report(state: &Arc<AppState>) {
             let (text, keyboard) = format_report(&data, &state.callback, t);
             match state
                 .telegram
-                .send_card(user_id, &text, Some(&keyboard))
+                .send_message(user_id, &text, Some("HTML"), Some(&keyboard), true)
                 .await
             {
                 Ok(_) => {

@@ -72,7 +72,7 @@ mod tests {
 
     fn tf(key: &str, args: &[&str]) -> String {
         let template = match key {
-            "work_code" => "编号：{}",
+            "work_code" => "🆔 编号：{}",
             "work_released" => "发行：{}",
             "work_date_unknown" => "未知日期",
             other => other,
@@ -96,7 +96,7 @@ mod tests {
         let lines = work_metadata(&work, &tf);
         assert_eq!(
             lines,
-            vec!["编号：<code>SSIS-123</code>", "发行：2024-06-15"]
+            vec!["🆔 编号：<code>SSIS-123</code>", "发行：2024-06-15"]
         );
     }
 
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "编号：<code>&lt;b&gt;ID&lt;/b&gt;</code>".to_string(),
+                "🆔 编号：<code>&lt;b&gt;ID&lt;/b&gt;</code>".to_string(),
                 "发行：未知日期".to_string()
             ]
         );

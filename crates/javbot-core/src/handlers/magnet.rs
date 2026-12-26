@@ -1,7 +1,7 @@
 use crate::activity::SessionForm;
 use crate::app::AppState;
 use crate::formatters::format_magnet_summary;
-use crate::formatters::ui::{TranslateFn, rich_para};
+use crate::formatters::ui::TranslateFn;
 use crate::handlers::common::{lang_for_update, lang_for_user, magnet_prompt, make_translator};
 use crate::handlers::search::parse_decimal_i64;
 use crate::navigation::encode_nav;
@@ -11,15 +11,14 @@ use crate::util::html::escape_html;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Insert a cache/stale note as its own `<p><i>…</i></p>` block right after the
-/// summary card's `<h3>…</h3>` title.
+/// Insert a cache/stale note as its own `<i>…</i>` line right after the plain
+/// HTML summary card's `<b>…</b>` title line.
 fn insert_note_after_title(html: &str, note: &str) -> String {
-    let block = rich_para(&format!("<i>{note}</i>"));
-    if let Some(pos) = html.find("</h3>") {
-        let cut = pos + "</h3>".len();
-        return format!("{}\n\n{}{}", &html[..cut], block, &html[cut..]);
+    if let Some(pos) = html.find("</b>") {
+        let cut = pos + "</b>".len();
+        return format!("{}\n<i>{note}</i>{}", &html[..cut], &html[cut..]);
     }
-    format!("{}\n\n{html}", block)
+    format!("<i>{note}</i>\n{html}")
 }
 
 pub async fn run_magnet_reply(
@@ -188,7 +187,7 @@ pub async fn run_magnet_reply(
                 &state.telegram,
                 msg,
                 uid,
-                SessionForm::Rich,
+                SessionForm::Text,
                 &text,
                 None,
                 Some(&keyboard),
@@ -197,7 +196,7 @@ pub async fn run_magnet_reply(
     } else {
         state
             .activity
-            .show_rich(
+            .show_text(
                 &state.telegram,
                 q_data,
                 msg,

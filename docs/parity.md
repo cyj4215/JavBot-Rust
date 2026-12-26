@@ -12,7 +12,7 @@
 
 ## 与 Python 版的对应
 
-- **保留**：环境变量与默认值（`RANK_FEATURE_AVATARS` 默认值按本轮产品决定改为开启）、既有命令解析（`/search` `/magnet` `/m` 保留解析但返回引导卡）、三语翻译（既有 i18n key 全部保留；第二轮新增 27 个、报告内容优化新增 22 个，三份 locale 均 389 键）、导航与签名回调 token 格式、收藏/历史/榜单/磁力/推送交互流程、SQLite 15 张表/索引、`data/` 文件布局、健康检查语义、后台任务调度语义。
+- **保留**：环境变量与默认值（`RANK_FEATURE_AVATARS` 默认值按本轮产品决定改为开启）、既有命令解析（`/search` `/magnet` `/m` 保留解析但返回引导卡）、三语翻译（既有 i18n key 全部保留；第一轮界面收敛新增 27 个、报告内容优化新增 22 个，v3 新增 2 个，三份 locale 均 391 键，key 集合一致）、导航与签名回调 token 格式、收藏/历史/榜单/磁力/推送交互流程、SQLite 15 张表/索引、`data/` 文件布局、健康检查语义、后台任务调度语义。
 - **未改变的隐藏契约**：旧 2 段回调 token 仍被拒绝；`favnow`/`unfavnow` 单次消费；明文广播仅用于 `nav:`，且 `nav:` 页面与 `src,page,sort,limit` 参数白名单未放宽；`push_outbox` 租约与 `user_seen_works` 去重；日期专用串不做时区平移；`escape_html` 覆盖所有拼入 HTML 的用户/外部数据。
 - **界面重构（2026-12-22）**：
   - 采用「录像店货架」视觉语言，`formatters/ui.rs` 提供 `shelf_tag`、`card_header`、`join_meta`、`section`、`join_blocks` 基础件；卡片统一以 `〔 标签 〕` 开头，配标题、斜体说明、`01` 编号条目、留白分层与两列键盘；移除用户文案里的装饰 emoji。
@@ -36,7 +36,36 @@
 
 ## 已执行验证
 
-### 2026-12-26 对话界面 v3（Telegram 原生卡片）后（当前）
+### 2026-12-26 第二轮修正：可复制性回归修复 + 语义 emoji（当前）
+
+- **触发**：v3 富文本化后界面缺少语义图标，且 Rich Messages 的 `<code>` 不能点按复制（排行榜/磁力/汇总/报告/管理页已在上一任务改回普通 HTML；本任务补齐其余界面的语义 emoji 并完成全站收尾）。
+- **三语 locale（zh_CN / en_US / ja_JP 同步，均 391 键，key 集合一致，未新增/删除 key）**：
+  - 主菜单/导航标题与按钮：`bot_welcome` `👋 `、`bot_started` `🚀 `、`menu_*`（搜索女优 `🔍 `、发现 `🧭 `、收藏 `⭐ `、设置 `⚙️ `、热门榜 `🏆 `、新人榜 `🌱 `、我的收藏 `⭐ `、收藏新作 `🆕 `、系列订阅 `📺 `、导出收藏 `📤 `、帮助 `📖 `、搜索历史 `🕘 `、使用统计 `📊 `、返回主菜单 `🏠 `、搜索磁力 `🧲 `）；`tag_*` 卡片标题（`tag_main` `🏠 `、`tag_search` `🔍 `、`tag_discover` `🧭 `、`tag_collection` `⭐ `、`tag_profile` `👩 `、`tag_works`/`tag_work` `🎬 `、`tag_magnets` `🧲 `、`tag_favorites` `⭐ `、`tag_favlatest` `🆕 `、`tag_history` `🕘 `、`tag_rank` `🏆 `、`tag_rookie` `🌱 `、`tag_help` `📖 `、`tag_settings` `⚙️ `、`tag_stats` `📊 `、`tag_series` `📺 `、`tag_push`/`tag_digest` `📬 `、`tag_report` `📋 `）；`nav_back`/`nav_menu`/`nav_prev`/`nav_next` 保持纯文字不动（已有大量测试引用）。
+  - 设置/帮助/统计/历史：`settings_title` `⚙️ `、`settings_language` `🌐 <b>语言</b>  {}`、`settings_push` `📬 <b>新作推送</b>  {}`、`settings_hint`/`settings_push_hint` `💡 `；`help_title` `📖 `、`help_intro` `💡 `、`help_sec_query` `🔍 `、`help_sec_discover` `🧭 `、`help_favorites` `⭐ `、`help_sec_more` `📦 `、`help_commands` `📌 `；`stats_title`/`stats_empty` `📊 `、`stats_subtitle` `📈 `、`stat_*`（🔍 👩 🧲 ⭐ 🗑️）；`history_title` `🕘 `、`history_empty` 两段 `🕘 `/`💡 `、`history_total` `📊 `、`history_hint` `💡 `。
+  - 搜索/资料/详细资料/作品：`search_result` `🔍 `、`search_actress` 首行前 `🔍 `、`search_loading` `⏳ `、`search_failed` `⚠️ `、`search_no_result` 改 `<b>❌ 未找到</b>  <code>{}</code>`、`search_suggestions`/`search_try_full_name` `💡 `、`search_click_button` `👇 `、`search_magnet_for` `🧲 `、`search_retry` `🔄 `；`profile_*`（👩 🆔 🔎 🎂 📏 📐 👙 🔗 📝 📚 ⭐ ✅ 🎬 ⬅️）；`ui_section_*`（📝 📌 📐 🎬 📰 ✨ 🔖 🔗 💬）；`detail_*` 字段（📋 🎂 📍 🌏 🏷️ 🩸 💼 🎭 🏢 📄 🎬 📌 🔖 📊 🎞️ 📅 🎨 🏅）；`works_*`/`work_*`（📄 🎬 🔄 👩 ⚠️ 🧲 ⏱️ ⭐ 👥 🏷️ 📺 🆔 📅 🌐 ⬅️ ⏳）。
+  - 系列订阅与收藏：`series_*`（📺 💡 🧭 🔔 🔕 ✅ 🎬 ⚠️ ⏳）、`fav_*`（⭐ 🆕 ✅ 🗑️ ⚠️ ❌ 📤 🔍 🎬 👩 📌 📰 🎂 👙 🩸 🎬 📅 📊 📄 ⬅️ ➡️；`fav_page_prev` `⬅️ 上一页`、`fav_page_next` `下一页 ➡️`，旧图标 `←`/`→` 由 `⬅️`/`➡️` 取代）；`push_*`（📬 ✅ 🔕 ⚡ 📦；`push_unknown` 保持）；`rank_number_invalid` `⚠️ `；`fav_unknown_actress`/`fav_unknown_date` 保持不动。
+  - 校验脚本逐 key 比对 `HEAD`：除显式改动（`search_no_result`、`settings_language`、`settings_push`、`history_empty`、`magnet_no_result`/`rank_rookie_meta` 原有键首次补前缀）外均为纯前缀追加，原有措辞与占位符不变。
+- **代码层（动态文本）**：
+  - `formatters/profile.rs`：资料标题行 `<b>👩 {star_name}</b>`（空名用 locale `profile_title`，不叠双 emoji）；`star_id` 保持 `<code>`（资料卡为普通 HTML/照片 caption，可复制）；`profile_id` 前加 `🆔 `；未找到分支 `search_no_result` 文案已带 `❌`。
+  - `formatters/favorites.rs`：收藏卡首行 `<b>👩 {name}</b>  <i>{pos}</i>`；别名行前 `✨ `；其余标签由 locale 自动带 emoji；caption ≤1024 回退逻辑不变。
+  - `handlers/works.rs`：`build_works_page` 首行 `<b>🎬 {star_name}</b>`；`build_work_detail` 首条标题（`title_cn` 或仅 `title`）前加 `🎬 ` 一次；`work_metadata` 走 locale `🆔`/`📅`。
+  - `handlers/history.rs`：历史关键词按钮 `🔍 ` 前缀不计入 14 字截断（`🔍 ` + 截断后 14 字/加 `…`），卡片 footer 用 `history_hint`（`💡 `）；新增 2 个单测（真实 `AppState` + 空态）。
+  - `handlers/stats.rs`：Rich 表格 `<code>{value}</code>` 改为纯文本 `{value}`（Rich `<code>` 不可点按复制），并断言渲染结果无 `<code>`。
+  - `formatters/push.rs`：即时推送不再用 Rich（本就走普通 HTML caption），卡片结构改为 `<b>📬 标题</b>` / `<b>🎬 番号</b>` / `<b>👩 女优名</b>` / `<blockquote>标题</blockquote>` / `<i>📅 日期</i>`，磁力串 `<code>` 保留可复制；`push_unknown` 显示 `<b>🎬 ?</b>`。
+  - `handlers/common.rs`：`menu_text`/`discover_view`/`collection_view`/`search_prompt`/`magnet_prompt`/`help_text`/`settings_view`/`startup_message_text` 继续用 locale 标题，emoji 自动来自文案，未新增硬编码。
+  - `examples/ui_preview.rs`：追加三语 `MENU` / `DISCOVER` / `COLLECTION` / `SEARCH PROMPT` / `MAGNET PROMPT` / `HELP` / `SETTINGS` / `STARTUP MESSAGE` 输出。
+- **全仓 `<code>` 审计**：Rich 渲染的界面均无需要复制的 `<code>`（仅帮助命令说明保留 `<code>/cmd</code>` 作展示用途；`stats` 已去 code）。可复制字段所在普通 HTML/照片 caption 保留 `<code>`：资料卡 `star_id`、作品元数据番号、收藏新作逐条文本行、搜索未找到查询词、即时推送磁力串、排行榜名单、磁力摘要、每日汇总/报告番号、管理健康页日志。
+- **文档**：`DESIGN.md` 改写「无装饰 emoji」禁令 → 新增「语义 emoji 约定」对照表与「可复制性规则」，更新两种渲染模式表；`AGENTS.md` 补充三语语义 emoji 约定与「可复制字段必须走普通 HTML」，并把每日汇总/3 日报告标注为普通 HTML 卡片；`docs/architecture.md`、`README.md`、`PRODUCT.md` 同步；`docs/ui-redesign-v3.md` 文末追加「2026-12-26 调整（第二轮，现行）」。
+- **实际验证**（本轮真实运行）：
+  - `cargo fmt --all && cargo fmt --all -- --check` → 通过。
+  - `cargo clippy --workspace --all-targets -- -D warnings` → 通过。
+  - `cargo test --workspace` → **189 passed, 0 failed**（lib 162 + foundation 13 + inbound_e2e 14 + 0 doc tests）。
+  - `cargo run -q -p javbot-core --example ui_preview` → 三语输出 PROFILE / PUSH / DIGEST / REPORT / REPORT QUIET / MAGNETS / FAVORITE / RANKING + MENU / DISCOVER / COLLECTION / SEARCH PROMPT / MAGNET PROMPT / HELP / SETTINGS / STARTUP MESSAGE，已目检 emoji 标题、统计无 code、历史按钮 `🔍 `、推送 `🎬 番号`/`👩 女优`。
+  - 三份 locale JSON 均 391 键且 key 集合完全一致（Python 校验 + `services::i18n` 单测）。
+- **兼容性未变项**：回调 token 格式与单次消费、`nav:` 白名单、`hub:` 载荷、2×2 主菜单、命令集合、三语 key 集合与数量（391）、消息 ≤4096 / caption ≤1024、外部数据先 `escape_html`、推送/汇总/报告业务逻辑与字段上限、SQLite schema；`nav_back`/`nav_menu`/`nav_prev`/`nav_next` 文案未加 emoji（保持已有测试与按钮简洁）。
+- **未执行**：真实 Telegram 客户端对 emoji 的渲染截图（无真实会话环境）；`docs/ui-preview/index.html` 静态预览未按语义 emoji 重画（仍为旧版示意，以 `ui_preview` 输出为准）；真实网络下发送 Rich/普通 HTML 的上线冒烟。另外 `docs/parity.md` 上一轮 v3 记录中的「187 passed」为当时数字，本轮已完成并记录 189 passed。
+
+### 2026-12-26 对话界面 v3（Telegram 原生卡片）后
 
 - **调研依据**（2026-12-26 抓取 `https://core.telegram.org/bots/api` 与 `/bots/api-changelog`，当前 Bot API 10.5，2026-11-22）：9.4（2026-02-09）按钮 `style` = `primary`/`success`/`danger`；10.1（2026-06-11）Rich Messages（`sendRichMessage`、`editMessageText` 的 `rich_message`，上限 32768 字符 / 500 块 / 16 层嵌套，必须显式块标签）；10.3（2026-08-24）按钮 `disabled`（`DisabledButton {}`）；10.5 当前版本。采用 style、Rich HTML 与 disabled；未采用 `date_time` 实体、`icon_custom_emoji_id`、群聊 Ephemeral、`<tg-button>` 等。详见 `docs/ui-redesign-v3.md`。
 - **改了什么**：
@@ -45,7 +74,7 @@
   - 按钮：`InlineKeyboardButton.style` 语义化（`primary` 每屏最多 1 个；`success` 收藏/订阅与当前激活状态；`danger` 移除类单独成行）；设置页当前语言/推送模式改为 `disabled + success`、无 `callback_data`/`url`（`InlineKeyboardButton::disabled`），去掉 `✓ ` 前缀；导航按钮默认无色。
   - 交互反馈：女优搜索、作品加载、作品详情、磁力搜索、热门榜/新人榜、收藏新作、系列发现开始前 `send_chat_action("typing")`（best-effort）；回调 answer 行为不变。
   - 文案：新增 `bot_short_description`/`bot_description`（三语同步，短描述 ≤120 / 描述 ≤512）；`bot_welcome` 改为 `<br>` 两句正文；`rank_error`/`rank_still_loading` 改为纯句；`rank_cached` 去掉 `<i>`；三份 locale 均为 **391 键**（原 389 + 2），key 集合一致，新 key 进入 `services/i18n.rs` 必需 key 测试。
-- **兼容性未变项**：回调 token 格式与 `favnow`/`unfavnow` 单次消费、`nav:` 白名单（`src,page,sort,limit`）、`hub:` 快捷入口载荷、2×2 主菜单四入口、命令集合（`/search` `/magnet` `/m` 仍为引导卡）、三语 key 集合一致、消息正文 ≤4096 / caption ≤1024、外部数据先 `escape_html`、推送/每日汇总/3 日收藏报告逻辑（汇总与报告改为 Rich 卡片输出，业务规则与字段上限不变）、SQLite schema 与缓存布局。
+- **兼容性未变项**：回调 token 格式与 `favnow`/`unfavnow` 单次消费、`nav:` 白名单（`src,page,sort,limit`）、`hub:` 快捷入口载荷、2×2 主菜单四入口、命令集合（`/search` `/magnet` `/m` 仍为引导卡）、三语 key 集合一致、消息正文 ≤4096 / caption ≤1024、外部数据先 `escape_html`、推送/每日汇总/3 日收藏报告逻辑（汇总与报告现为普通 HTML 卡片输出以保留可复制番号，业务规则与字段上限不变）、SQLite schema 与缓存布局。
 - **实际验证**（本轮真实运行）：
   - `cargo fmt --all -- --check` → 通过。
   - `cargo clippy --workspace --all-targets -- -D warnings` → 通过。

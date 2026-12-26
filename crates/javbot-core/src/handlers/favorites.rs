@@ -1743,7 +1743,7 @@ mod tests {
         let rows = edited_rows(&mock).await;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 2);
-        assert_eq!(rows[0][0].text, "收藏");
+        assert_eq!(rows[0][0].text, "⭐ 收藏");
         assert!(
             rows[0][0]
                 .callback_data
@@ -1767,7 +1767,7 @@ mod tests {
         let q = callback_query_with_markup(Some(legacy));
         update_favorite_keyboard(&state, &q, true, "三上悠亜", "zh_CN", false).await;
         let rows = edited_rows(&mock).await;
-        assert_eq!(rows[0][0].text, "已收藏");
+        assert_eq!(rows[0][0].text, "✅ 已收藏");
         assert!(
             rows[0][0]
                 .callback_data
@@ -1780,7 +1780,7 @@ mod tests {
         assert!(rows[1].iter().all(|button| button.style.is_none()));
 
         // No reply_markup fallback: 收藏/已收藏 success + 最新作品 primary.
-        for (is_favorited, expected_label) in [(false, "收藏"), (true, "已收藏")] {
+        for (is_favorited, expected_label) in [(false, "⭐ 收藏"), (true, "✅ 已收藏")] {
             mock.calls.lock().clear();
             let q = callback_query_with_markup(None);
             update_favorite_keyboard(&state, &q, is_favorited, "三上悠亜", "zh_CN", false).await;
@@ -1789,7 +1789,7 @@ mod tests {
             assert_eq!(rows[0].len(), 2);
             assert_eq!(rows[0][0].text, expected_label);
             assert_eq!(rows[0][0].style.as_deref(), Some("success"));
-            assert_eq!(rows[0][1].text, "最新作品");
+            assert_eq!(rows[0][1].text, "🎬 最新作品");
             assert!(
                 rows[0][1]
                     .callback_data

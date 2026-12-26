@@ -1333,7 +1333,7 @@ mod rich_send_tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "sendRichMessage");
         let html = calls[0].1["rich_message"]["html"].as_str().unwrap();
-        assert!(html.starts_with("<h3>主菜单</h3>"), "{html}");
+        assert!(html.starts_with("<h3>🏠 主菜单</h3>"), "{html}");
         assert!(!html.contains("〔"), "{html}");
         assert_eq!(
             calls[0].1["rich_message"]["skip_entity_detection"],
@@ -1357,9 +1357,9 @@ mod rich_send_tests {
         let html = rich_calls.last().unwrap().1["rich_message"]["html"]
             .as_str()
             .unwrap();
-        assert!(html.starts_with("<h3>使用帮助</h3>"), "{html}");
+        assert!(html.starts_with("<h3>📖 使用帮助</h3>"), "{html}");
         assert!(
-            html.contains("<details open><summary>查询</summary>"),
+            html.contains("<details open><summary>🔍 查询</summary>"),
             "{html}"
         );
         assert!(!html.contains("〔 帮助 〕"), "{html}");
@@ -1380,7 +1380,7 @@ mod rich_send_tests {
             .collect();
         let settings = rich_calls.last().unwrap();
         let html = settings.1["rich_message"]["html"].as_str().unwrap();
-        assert!(html.starts_with("<h3>设置</h3>"), "{html}");
+        assert!(html.starts_with("<h3>⚙️ 设置</h3>"), "{html}");
         assert!(html.contains("<footer>"), "{html}");
         let btn = &settings.1["reply_markup"]["inline_keyboard"][0][0];
         assert_eq!(btn["text"], json!("中文"));
@@ -1410,7 +1410,7 @@ mod rich_send_tests {
         let html = rich_calls.last().unwrap().1["rich_message"]["html"]
             .as_str()
             .unwrap();
-        assert!(html.starts_with("<h3>设置</h3>"), "{html}");
+        assert!(html.starts_with("<h3>⚙️ 设置</h3>"), "{html}");
         assert!(html.contains("<p>不支持的语言代码"), "{html}");
 
         // /language ja_JP → v3 confirmation card.
@@ -1430,7 +1430,7 @@ mod rich_send_tests {
         let html = rich_calls.last().unwrap().1["rich_message"]["html"]
             .as_str()
             .unwrap();
-        assert!(html.starts_with("<h3>設定</h3>"), "{html}");
+        assert!(html.starts_with("<h3>⚙️ 設定</h3>"), "{html}");
         assert!(html.contains("日本語"), "{html}");
     }
 
@@ -1446,8 +1446,8 @@ mod rich_send_tests {
             .await;
         let calls = sent_rich(&mock);
         let html = calls[0].1["rich_message"]["html"].as_str().unwrap();
-        assert!(html.starts_with("<h3>使用统计</h3>"), "{html}");
-        assert!(html.contains("<p>暂无统计数据。</p>"), "{html}");
+        assert!(html.starts_with("<h3>📊 使用统计</h3>"), "{html}");
+        assert!(html.contains("<p>📊 暂无统计数据。</p>"), "{html}");
 
         // Stats with data → table with a row per metric.
         state.favorites.increment_stat("total_searches", 3).await;
@@ -1462,11 +1462,12 @@ mod rich_send_tests {
         let html = calls.last().unwrap().1["rich_message"]["html"]
             .as_str()
             .unwrap();
-        assert!(html.starts_with("<h3>使用统计</h3>"), "{html}");
+        assert!(html.starts_with("<h3>📊 使用统计</h3>"), "{html}");
         assert!(html.contains("<p><i>"), "{html}");
         assert!(html.contains("<table bordered striped>"), "{html}");
         assert!(html.contains("<tr><td>"), "{html}");
-        assert!(html.contains("<td><code>3</code></td>"), "{html}");
+        assert!(html.contains("<td>3</td>"), "{html}");
+        assert!(!html.contains("<code>"), "{html}");
         assert!(
             calls.last().unwrap().1["reply_markup"]["inline_keyboard"][0][0]
                 .get("style")
@@ -1487,8 +1488,8 @@ mod rich_send_tests {
         let html = calls.last().unwrap().1["rich_message"]["html"]
             .as_str()
             .unwrap();
-        assert!(html.starts_with("<h3>最近搜索</h3>"), "{html}");
-        assert!(html.contains("<p><i>共 1 条记录</i></p>"), "{html}");
+        assert!(html.starts_with("<h3>🕘 最近搜索</h3>"), "{html}");
+        assert!(html.contains("<p><i>📊 共 1 条记录</i></p>"), "{html}");
         assert!(
             html.contains("<p><b>01</b>  <b>三上悠亜</b>  <i>"),
             "{html}"
@@ -1538,7 +1539,7 @@ mod rich_send_tests {
             edit.1["rich_message"]["html"]
                 .as_str()
                 .unwrap()
-                .starts_with("<h3>设置</h3>")
+                .starts_with("<h3>⚙️ 设置</h3>")
         );
     }
 
@@ -1648,7 +1649,7 @@ mod tests {
         state.favorites.set_user_language(1001, "en_US").await;
         state.favorites.set_push_mode(1001, "off").await;
         let (text, kb) = settings_view(&state, 1001, "en_US").await;
-        assert!(text.starts_with("<h3>Settings</h3>"), "text={text}");
+        assert!(text.starts_with("<h3>⚙️ Settings</h3>"), "text={text}");
         assert!(!text.contains("〔"), "text={text}");
         assert!(text.contains("<footer>"), "text={text}");
         assert!(!text.contains("✓"), "no checkmark prefix: {text}");
@@ -1658,7 +1659,7 @@ mod tests {
         // The three push-hint lines keep their italic wrapper and turn newlines into <br>.
         assert!(
             text.contains(
-                "<p><i>Instant: notify as soon as a new work appears<br>Daily digest: one combined message per day (favorites and series)<br>While push is on, a 3-day favorites report is sent every 3 days</i></p>"
+                "<p><i>💡 Instant: notify as soon as a new work appears<br>Daily digest: one combined message per day (favorites and series)<br>While push is on, a 3-day favorites report is sent every 3 days</i></p>"
             ),
             "push hint line breaks: {text}"
         );
@@ -1777,7 +1778,7 @@ mod tests {
         let menu = menu_text(&state, "zh_CN");
         assert_eq!(
             menu,
-            "<h3>主菜单</h3>\n\n<p>欢迎回来。女优资料、作品、磁力与收藏，都在这里。<br>发送女优名开始查询；磁力在作品卡片里。</p>"
+            "<h3>🏠 主菜单</h3>\n\n<p>👋 欢迎回来。女优资料、作品、磁力与收藏，都在这里。<br>发送女优名开始查询；磁力在作品卡片里。</p>"
         );
         let kb = menu_keyboard(&state, "zh_CN");
         assert_eq!(
@@ -1800,25 +1801,34 @@ mod tests {
         assert!(!menu.contains("〔"));
 
         let (discover, _) = discover_view(&state, "en_US");
-        assert!(discover.starts_with("<h3>Discover</h3>"), "{discover}");
+        assert!(discover.starts_with("<h3>🧭 Discover</h3>"), "{discover}");
         assert!(discover.contains("<p><i>"), "{discover}");
         assert!(!discover.contains("〔"), "{discover}");
         let (collection, _) = collection_view(&state, "en_US");
         assert!(
-            collection.starts_with("<h3>Collection</h3>"),
+            collection.starts_with("<h3>⭐ Collection</h3>"),
             "{collection}"
         );
         assert!(collection.contains("<p><i>"), "{collection}");
 
         let help = help_text(&state, "zh_CN");
-        assert!(help.starts_with("<h3>使用帮助</h3>"), "{help}");
+        assert!(help.starts_with("<h3>📖 使用帮助</h3>"), "{help}");
         assert!(
-            help.contains("<details open><summary>查询</summary>"),
+            help.contains("<details open><summary>🔍 查询</summary>"),
             "{help}"
         );
-        assert!(help.contains("<details><summary>发现</summary>"), "{help}");
-        assert!(help.contains("<details><summary>收藏</summary>"), "{help}");
-        assert!(help.contains("<details><summary>更多</summary>"), "{help}");
+        assert!(
+            help.contains("<details><summary>🧭 发现</summary>"),
+            "{help}"
+        );
+        assert!(
+            help.contains("<details><summary>⭐ 收藏</summary>"),
+            "{help}"
+        );
+        assert!(
+            help.contains("<details><summary>📦 更多</summary>"),
+            "{help}"
+        );
         assert!(
             help.contains("<footer>") && help.ends_with("</footer>"),
             "{help}"
@@ -1827,24 +1837,21 @@ mod tests {
         assert!(!help.contains("〔 帮助 〕"), "{help}");
 
         let (search, _) = search_prompt(&state, "zh_CN");
-        assert!(
-            search.starts_with("<h3>搜索女优</h3>") || search.starts_with("<h3>"),
-            "{search}"
-        );
+        assert!(search.starts_with("<h3>🔍 搜索女优</h3>"), "{search}");
         assert!(search.contains("<footer>"), "{search}");
         assert!(!search.contains("〔"), "{search}");
         assert!(!search.contains("<p><p>"), "nested paragraphs: {search}");
         assert!(!search.contains("</p></p>"), "nested paragraphs: {search}");
         assert!(
             search.contains(
-                "<p>发送女优名字进行查询，例如：<br>三上悠亚<br>明日花キララ<br>Yua Mikami</p>"
+                "<p>🔍 发送女优名字进行查询，例如：<br>三上悠亚<br>明日花キララ<br>Yua Mikami</p>"
             ),
             "search_actress lines should join with <br>: {search}"
         );
 
         let (magnet, kb) = magnet_prompt(&state, "zh_CN");
         assert!(
-            magnet.starts_with("<h3>磁力搜索已移到作品卡片</h3>"),
+            magnet.starts_with("<h3>🧲 磁力搜索已移到作品卡片</h3>"),
             "{magnet}"
         );
         assert!(!magnet.contains("<p><p>"), "nested paragraphs: {magnet}");

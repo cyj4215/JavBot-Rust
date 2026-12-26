@@ -382,6 +382,32 @@ fn find_rich_edit(calls: &[MockCall]) -> Option<&MockCall> {
         .find(|call| call.method == "editMessageText" && call.body.get("rich_message").is_some())
 }
 
+/// Extract the plain HTML body of a `sendMessage` / `editMessageText` call.
+fn html_text(call: &MockCall) -> String {
+    call.body
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn is_plain_send(call: &MockCall) -> bool {
+    call.method == "sendMessage"
+        && call.body.get("parse_mode").and_then(Value::as_str) == Some("HTML")
+}
+
+fn find_plain_send(calls: &[MockCall]) -> Option<&MockCall> {
+    calls.iter().find(|call| is_plain_send(call))
+}
+
+fn find_plain_edit(calls: &[MockCall]) -> Option<&MockCall> {
+    calls.iter().find(|call| {
+        call.method == "editMessageText"
+            && call.body.get("parse_mode").and_then(Value::as_str) == Some("HTML")
+            && call.body.get("rich_message").is_none()
+    })
+}
+
 fn assert_keyboard(call: &MockCall, expected: &[&[(&str, &str)]]) {
     let actual = button_rows(call);
     let expected: Vec<Vec<(String, String)>> = expected
@@ -409,11 +435,11 @@ async fn inbound_commands_and_callbacks_use_telegram_api_and_persist_state() {
     let start_call = find_rich_send(&calls).expect("start rich reply");
     let start_text = rich_html(start_call);
     assert!(
-        start_text.starts_with("<h3>MAIN MENU</h3>"),
+        start_text.starts_with("<h3>🏠 MAIN MENU</h3>"),
         "start text={start_text}"
     );
     assert!(
-        start_text.contains("<p>Welcome back."),
+        start_text.contains("<p>👋 Welcome back."),
         "start text={start_text}"
     );
     assert!(
@@ -461,7 +487,7 @@ async fn inbound_commands_and_callbacks_use_telegram_api_and_persist_state() {
     );
     let settings_html = rich_html(edited);
     assert!(
-        settings_html.starts_with("<h3>Settings</h3>"),
+        settings_html.starts_with("<h3>⚙️ Settings</h3>"),
         "{settings_html}"
     );
     assert!(
@@ -479,7 +505,7 @@ async fn inbound_commands_and_callbacks_use_telegram_api_and_persist_state() {
     assert!(has_method(&calls, "answerCallbackQuery"), "calls={calls:?}");
     let edited = find_rich_edit(&calls).expect("rich settings edit after lang");
     assert!(
-        rich_html(edited).starts_with("<h3>設定</h3>"),
+        rich_html(edited).starts_with("<h3>⚙️ 設定</h3>"),
         "{:?}",
         rich_html(edited)
     );
@@ -498,7 +524,7 @@ async fn inbound_commands_and_callbacks_use_telegram_api_and_persist_state() {
     assert!(has_method(&calls, "answerCallbackQuery"), "calls={calls:?}");
     let edited = find_rich_edit(&calls).expect("rich settings edit after pushmode");
     assert!(
-        rich_html(edited).contains("<h3>設定</h3>"),
+        rich_html(edited).contains("<h3>⚙️ 設定</h3>"),
         "{:?}",
         rich_html(edited)
     );
@@ -570,10 +596,22 @@ async fn inbound_commands_and_callbacks_use_telegram_api_and_persist_state() {
         );
         match text {
             "/stats" | "/push" | "/admin" | "/s" => {
-                assert!(
-                    has_method(&calls, "sendRichMessage"),
-                    "{text} should send a rich card: {calls:?}"
-                );
+                if text == "/admin" {
+                    let sent = find_plain_send(&calls).unwrap_or_else(|| {
+                        panic!("{text} should send a plain HTML card: {calls:?}")
+                    });
+                    let html = html_text(sent);
+                    assert!(html.starts_with("<b>🩺 健康状态</b>"), "{html}");
+                    assert!(
+                        !html.contains("<h3>") && !html.contains("<h4>") && !html.contains("<p>"),
+                        "{html}"
+                    );
+                } else {
+                    assert!(
+                        has_method(&calls, "sendRichMessage"),
+                        "{text} should send a rich card: {calls:?}"
+                    );
+                }
             }
             _ => {}
         }
@@ -703,42 +741,43 @@ async fn digest_delivers_favorite_and_series_works_as_index_card() {
 
     check_and_send_digests(&state).await;
     let calls = mock.take();
-    let sent: Vec<&MockCall> = calls
-        .iter()
-        .filter(|call| call.method == "sendRichMessage")
-        .collect();
+    let sent: Vec<&MockCall> = calls.iter().filter(|call| is_plain_send(call)).collect();
     assert_eq!(
         sent.len(),
         1,
-        "digest should be one rich message: {calls:?}"
+        "digest should be one plain HTML message: {calls:?}"
     );
     assert!(
-        calls.iter().all(|call| call.method != "sendMessage"),
-        "digest must not fall back to sendMessage: {calls:?}"
+        calls.iter().all(|call| call.method != "sendRichMessage"),
+        "digest must not use sendRichMessage: {calls:?}"
     );
     let body = &sent[0].body;
-    let text = rich_html(sent[0]);
-    assert!(text.starts_with("<h3>今日新作 · 2 部</h3>"), "text={text}");
+    let text = html_text(sent[0]);
+    assert!(text.starts_with("<b>📬 今日新作 · 2 部</b>"), "text={text}");
     assert!(!text.contains("〔"), "no shelf tag: {text}");
     assert!(
-        text.contains("<p><i>") && text.contains("1 位女优 · 1 个系列"),
+        text.contains("<i>📅 ") && text.contains("👩 1 位女优 · 📺 1 个系列"),
         "text={text}"
     );
     assert!(text.contains("三上悠亜"), "text={text}");
-    assert!(text.contains("系列 · VR BEST"), "text={text}");
-    assert!(text.contains("SSIS-999"), "text={text}");
-    assert!(text.contains("SIRO-5795"), "text={text}");
+    assert!(text.contains("📺 系列 · VR BEST"), "text={text}");
+    assert!(text.contains("<code>SSIS-999</code>"), "text={text}");
+    assert!(text.contains("<code>SIRO-5795</code>"), "text={text}");
     assert!(
-        text.contains("<p><b>01</b>  <b>三上悠亜</b><br>"),
+        text.contains("<b>01</b>  <b>👩 三上悠亜</b>\n🎬 <code>SSIS-999</code>"),
         "group block: {text}"
     );
     assert!(
-        text.contains("<p><b>02</b>  <b>系列 · VR BEST</b><br>"),
+        text.contains("<b>02</b>  <b>📺 系列 · VR BEST</b>\n🎬 <code>SIRO-5795</code>"),
         "group block: {text}"
     );
     assert!(
-        text.ends_with("<footer>点按下方「磁力 番号」查看链接。</footer>"),
+        text.ends_with("<i>💡 点按下方「磁力 番号」查看链接。</i>"),
         "footer hint: {text}"
+    );
+    assert!(
+        !text.contains("<h3>") && !text.contains("<footer>") && !text.contains("<p>"),
+        "digest must be plain HTML: {text}"
     );
     assert!(
         !text.contains("magnet:?xt="),
@@ -754,11 +793,11 @@ async fn digest_delivers_favorite_and_series_works_as_index_card() {
     assert_eq!(magnet_row.len(), 2);
     assert_eq!(
         magnet_row[0].get("text").and_then(Value::as_str),
-        Some("磁力 SSIS-999")
+        Some("🧲 磁力 SSIS-999")
     );
     assert_eq!(
         magnet_row[1].get("text").and_then(Value::as_str),
-        Some("磁力 SIRO-5795")
+        Some("🧲 磁力 SIRO-5795")
     );
     let footer: Vec<(Option<&str>, Option<&str>)> = rows[1]
         .as_array()
@@ -774,7 +813,7 @@ async fn digest_delivers_favorite_and_series_works_as_index_card() {
     assert_eq!(
         footer,
         vec![
-            (Some("收藏"), Some("hub:collection")),
+            (Some("⭐ 收藏"), Some("hub:collection")),
             (Some("主菜单"), Some("nav:page:menu")),
         ]
     );
@@ -832,10 +871,17 @@ async fn command_pages_replace_active_session() {
         )
         .await;
         let calls = mock.take();
-        assert!(
-            has_method(&calls, "sendRichMessage"),
-            "{command}: {calls:?}"
-        );
+        if *command == "/admin" {
+            assert!(
+                has_method(&calls, "sendMessage"),
+                "{command} should send a plain HTML card: {calls:?}"
+            );
+        } else {
+            assert!(
+                has_method(&calls, "sendRichMessage"),
+                "{command}: {calls:?}"
+            );
+        }
         assert!(
             has_method(&calls, "deleteMessage"),
             "{command} should replace the active session: {calls:?}"
@@ -872,12 +918,12 @@ async fn home_settings_and_hub_callbacks_cover_all_features() {
         start_call,
         &[
             &[
-                ("Search Actress", "nav:page:search"),
-                ("Discover", "hub:discover"),
+                ("🔍 Search Actress", "nav:page:search"),
+                ("🧭 Discover", "hub:discover"),
             ],
             &[
-                ("Collection", "hub:collection"),
-                ("Settings", "nav:page:settings"),
+                ("⭐ Collection", "hub:collection"),
+                ("⚙️ Settings", "nav:page:settings"),
             ],
         ],
     );
@@ -916,7 +962,7 @@ async fn home_settings_and_hub_callbacks_cover_all_features() {
     let (settings_text, settings_kb) =
         javbot_core::handlers::common::settings_view(&state, 1001, "en_US").await;
     assert!(
-        settings_text.starts_with("<h3>Settings</h3>"),
+        settings_text.starts_with("<h3>⚙️ Settings</h3>"),
         "settings text={settings_text}"
     );
     assert!(
@@ -938,7 +984,7 @@ async fn home_settings_and_hub_callbacks_cover_all_features() {
     // Multi-line push hint keeps its italic and breaks lines with <br>.
     assert!(
         settings_text.contains(
-            "<p><i>Instant: notify as soon as a new work appears<br>Daily digest: one combined message per day (favorites and series)<br>While push is on, a 3-day favorites report is sent every 3 days</i></p>"
+            "<p><i>💡 Instant: notify as soon as a new work appears<br>Daily digest: one combined message per day (favorites and series)<br>While push is on, a 3-day favorites report is sent every 3 days</i></p>"
         ),
         "settings push hint lines: {settings_text}"
     );
@@ -968,21 +1014,29 @@ async fn home_settings_and_hub_callbacks_cover_all_features() {
             ],
             vec![
                 // Active push mode: disabled, no callback_data, success style.
-                ("Instant".to_string(), None, true),
+                ("⚡ Instant".to_string(), None, true),
                 (
-                    "Daily digest".to_string(),
+                    "📬 Daily digest".to_string(),
                     Some("pushmode:digest".to_string()),
                     false
                 ),
-                ("Off".to_string(), Some("pushmode:off".to_string()), false),
+                (
+                    "🔕 Off".to_string(),
+                    Some("pushmode:off".to_string()),
+                    false
+                ),
             ],
             vec![
                 (
-                    "Usage Stats".to_string(),
+                    "📊 Usage Stats".to_string(),
                     Some("hub:stats".to_string()),
                     false
                 ),
-                ("Help".to_string(), Some("nav:page:help".to_string()), false),
+                (
+                    "📖 Help".to_string(),
+                    Some("nav:page:help".to_string()),
+                    false
+                ),
             ],
             vec![(
                 "Main Menu".to_string(),
@@ -1037,7 +1091,7 @@ async fn home_settings_and_hub_callbacks_cover_all_features() {
     let help_call = find_rich_send(&calls).expect("help rich reply");
     let help_text = rich_html(help_call);
     assert!(
-        help_text.starts_with("<h3>Help</h3>"),
+        help_text.starts_with("<h3>📖 Help</h3>"),
         "help text={help_text}"
     );
     assert!(
@@ -1087,8 +1141,8 @@ async fn home_settings_and_hub_callbacks_cover_all_features() {
         help_call,
         &[
             &[
-                ("Search Actress", "nav:page:search"),
-                ("Settings", "nav:page:settings"),
+                ("🔍 Search Actress", "nav:page:search"),
+                ("⚙️ Settings", "nav:page:settings"),
             ],
             &[("Main Menu", "nav:page:menu")],
         ],
@@ -1113,12 +1167,12 @@ async fn navigation_hubs_search_and_magnet_retirement() {
         start_call,
         &[
             &[
-                ("Search Actress", "nav:page:search"),
-                ("Discover", "hub:discover"),
+                ("🔍 Search Actress", "nav:page:search"),
+                ("🧭 Discover", "hub:discover"),
             ],
             &[
-                ("Collection", "hub:collection"),
-                ("Settings", "nav:page:settings"),
+                ("⭐ Collection", "hub:collection"),
+                ("⚙️ Settings", "nav:page:settings"),
             ],
         ],
     );
@@ -1154,7 +1208,7 @@ async fn navigation_hubs_search_and_magnet_retirement() {
     );
     let discover_text = rich_html(discover);
     assert!(
-        discover_text.starts_with("<h3>Discover</h3>"),
+        discover_text.starts_with("<h3>🧭 Discover</h3>"),
         "text={discover_text}"
     );
     assert!(
@@ -1169,8 +1223,8 @@ async fn navigation_hubs_search_and_magnet_retirement() {
         discover,
         &[
             &[
-                ("Top Actresses", "nav:page:rank:page:1"),
-                ("New Faces", "nav:page:rookie:page:1"),
+                ("🏆 Top Actresses", "nav:page:rank:page:1"),
+                ("🌱 New Faces", "nav:page:rookie:page:1"),
             ],
             &[("Main Menu", "nav:page:menu")],
         ],
@@ -1196,7 +1250,7 @@ async fn navigation_hubs_search_and_magnet_retirement() {
     );
     let collection_text = rich_html(collection);
     assert!(
-        collection_text.starts_with("<h3>Collection</h3>"),
+        collection_text.starts_with("<h3>⭐ Collection</h3>"),
         "text={collection_text}"
     );
     assert!(!collection_text.contains("〔"), "text={collection_text}");
@@ -1210,12 +1264,12 @@ async fn navigation_hubs_search_and_magnet_retirement() {
         collection,
         &[
             &[
-                ("My Favorites", "nav:page:favlist:page:1:sort:date"),
-                ("New Works", "hub:favlatest"),
+                ("⭐ My Favorites", "nav:page:favlist:page:1:sort:date"),
+                ("🆕 New Works", "hub:favlatest"),
             ],
             &[
-                ("Series", "hub:series"),
-                ("Export Favorites", "hub:exportfav"),
+                ("📺 Series", "hub:series"),
+                ("📤 Export Favorites", "hub:exportfav"),
             ],
             &[("Main Menu", "nav:page:menu")],
         ],
@@ -1231,12 +1285,12 @@ async fn navigation_hubs_search_and_magnet_retirement() {
     let search = find_rich_edit(&calls).expect("search rich edit");
     let search_text = rich_html(search);
     assert!(
-        search_text.starts_with("<h3>Search Actress</h3>"),
+        search_text.starts_with("<h3>🔍 Search Actress</h3>"),
         "text={search_text}"
     );
     assert!(!search_text.contains("〔"), "text={search_text}");
     assert!(
-        search_text.contains("<p>Send an actress name to search"),
+        search_text.contains("<p>🔍 Send an actress name to search"),
         "text={search_text}"
     );
     assert!(
@@ -1258,7 +1312,7 @@ async fn navigation_hubs_search_and_magnet_retirement() {
     assert_keyboard(
         search,
         &[&[
-            ("History", "nav:page:hist:page:1"),
+            ("🕘 History", "nav:page:hist:page:1"),
             ("Main Menu", "nav:page:menu"),
         ]],
     );
@@ -1279,7 +1333,7 @@ async fn navigation_hubs_search_and_magnet_retirement() {
     let guidance = find_rich_edit(&calls).expect("magnet guidance rich edit");
     let guidance_text = rich_html(guidance);
     assert!(
-        guidance_text.starts_with("<h3>Magnets are now on work cards</h3>"),
+        guidance_text.starts_with("<h3>🧲 Magnets are now on work cards</h3>"),
         "text={guidance_text}"
     );
     assert!(!guidance_text.contains("〔"), "text={guidance_text}");
@@ -1294,7 +1348,7 @@ async fn navigation_hubs_search_and_magnet_retirement() {
     assert_keyboard(
         guidance,
         &[&[
-            ("Search Actress", "nav:page:search"),
+            ("🔍 Search Actress", "nav:page:search"),
             ("Main Menu", "nav:page:menu"),
         ]],
     );
@@ -1337,7 +1391,7 @@ async fn navigation_hubs_search_and_magnet_retirement() {
         assert_keyboard(
             sent,
             &[&[
-                ("Search Actress", "nav:page:search"),
+                ("🔍 Search Actress", "nav:page:search"),
                 ("Main Menu", "nav:page:menu"),
             ]],
         );
@@ -1378,7 +1432,7 @@ async fn navigation_hubs_search_and_magnet_retirement() {
         .expect("answer");
     assert_eq!(
         answer.body.get("text").and_then(Value::as_str),
-        Some("Link expired, please search again")
+        Some("⚠️ Link expired, please search again")
     );
     assert_eq!(
         answer.body.get("show_alert").and_then(Value::as_bool),
@@ -1417,7 +1471,10 @@ async fn history_hides_legacy_av_id_queries_and_uses_search_actions() {
     let calls = mock.take();
     let sent = find_rich_send(&calls).expect("history rich reply");
     let text = rich_html(sent);
-    assert!(text.starts_with("<h3>Recent Searches</h3>"), "text={text}");
+    assert!(
+        text.starts_with("<h3>🕘 Recent Searches</h3>"),
+        "text={text}"
+    );
     assert!(!text.contains("〔"), "text={text}");
     assert!(
         text.contains("<b>01</b>"),
@@ -1476,7 +1533,7 @@ async fn rich_callback_session_restores_from_rich_message_and_edits_in_place() {
     let calls = mock.take();
     let sent = find_rich_send(&calls).expect("rich settings reply");
     let sent_html = rich_html(sent);
-    assert!(sent_html.starts_with("<h3>Settings</h3>"), "{sent_html}");
+    assert!(sent_html.starts_with("<h3>⚙️ Settings</h3>"), "{sent_html}");
     let session = state.activity.get(1001).expect("session after /language");
     assert!(
         matches!(
@@ -1566,7 +1623,7 @@ async fn rich_callback_session_restores_from_rich_message_and_edits_in_place() {
     );
     assert!(edited.body.get("text").is_none());
     let html = rich_html(edited);
-    assert!(html.starts_with("<h3>設定</h3>"), "{html}");
+    assert!(html.starts_with("<h3>⚙️ 設定</h3>"), "{html}");
     // Active language is now Japanese: disabled + success, no callback_data.
     let kb = &edited.body["reply_markup"]["inline_keyboard"];
     assert_eq!(kb[0][2]["text"], json!("日本語"));
@@ -1612,7 +1669,7 @@ async fn rich_cards_cover_stats_push_and_search_prompt_commands() {
     let calls = mock.take();
     let sent = find_rich_send(&calls).expect("stats rich reply");
     let html = rich_html(sent);
-    assert!(html.starts_with("<h3>Usage Statistics</h3>"), "{html}");
+    assert!(html.starts_with("<h3>📊 Usage Statistics</h3>"), "{html}");
     assert!(html.contains("No statistics yet"), "{html}");
     assert!(!html.contains("〔"), "{html}");
     assert!(
@@ -1628,14 +1685,15 @@ async fn rich_cards_cover_stats_push_and_search_prompt_commands() {
     let sent = find_rich_send(&calls).expect("stats rich reply with data");
     let html = rich_html(sent);
     assert!(html.contains("<table bordered striped>"), "{html}");
-    assert!(html.contains("<td><code>4</code></td>"), "{html}");
+    assert!(html.contains("<td>4</td>"), "{html}");
+    assert!(!html.contains("<code>"), "{html}");
 
     // /s (no args): search prompt title + paragraph + footer.
     dispatch_update(state.clone(), message_update(3, 1001, 1001, 3, "/s")).await;
     let calls = mock.take();
     let sent = find_rich_send(&calls).expect("search prompt rich reply");
     let html = rich_html(sent);
-    assert!(html.starts_with("<h3>Search Actress</h3>"), "{html}");
+    assert!(html.starts_with("<h3>🔍 Search Actress</h3>"), "{html}");
     assert!(html.contains("<footer>"), "{html}");
     assert!(!html.contains("〔"), "{html}");
 
@@ -1648,7 +1706,7 @@ async fn rich_cards_cover_stats_push_and_search_prompt_commands() {
     let calls = mock.take();
     let sent = find_rich_send(&calls).expect("lang invalid rich reply");
     let html = rich_html(sent);
-    assert!(html.starts_with("<h3>Settings</h3>"), "{html}");
+    assert!(html.starts_with("<h3>⚙️ Settings</h3>"), "{html}");
     assert!(html.contains("Unsupported language code"), "{html}");
     let kb = &sent.body["reply_markup"]["inline_keyboard"];
     assert_eq!(kb[0][0]["callback_data"], json!("nav:page:settings"));
@@ -1664,20 +1722,33 @@ async fn rich_cards_cover_stats_push_and_search_prompt_commands() {
     let calls = mock.take();
     let sent = find_rich_send(&calls).expect("push usage rich reply");
     let html = rich_html(sent);
-    assert!(html.starts_with("<h3>PUSH</h3>"), "{html}");
+    assert!(html.starts_with("<h3>📬 PUSH</h3>"), "{html}");
     assert!(
         html.contains("Usage: <code>/push [on|digest|off]</code>"),
         "{html}"
     );
     assert!(!html.contains("〔"), "{html}");
 
-    // /admin: rich health card with title and section headings.
+    // /admin: plain HTML health card with title and emoji section headings.
     dispatch_update(state.clone(), message_update(6, 1001, 1001, 6, "/admin")).await;
     let calls = mock.take();
-    let sent = find_rich_send(&calls).expect("admin rich reply");
-    let html = rich_html(sent);
-    assert!(html.starts_with("<h3>健康状态</h3>"), "{html}");
-    assert!(html.contains("<h4>"), "{html}");
+    let sent = find_plain_send(&calls).expect("admin plain HTML reply");
+    assert!(
+        !calls.iter().any(|call| call.method == "sendRichMessage"),
+        "{calls:?}"
+    );
+    let html = html_text(sent);
+    assert!(html.starts_with("<b>🩺 健康状态</b>"), "{html}");
+    assert!(html.contains("<b>📦 缓存</b>"), "{html}");
+    assert!(html.contains("<b>⚡ 响应速度</b>"), "{html}");
+    assert!(html.contains("<b>🗄️ SQLite</b>"), "{html}");
+    assert!(html.contains("<b>🌐 数据源</b>"), "{html}");
+    assert!(html.contains("<b>🔐 回调存储</b>"), "{html}");
+    assert!(html.contains("<b>⚠️ 最近错误</b>"), "{html}");
+    assert!(
+        !html.contains("<h3>") && !html.contains("<h4>") && !html.contains("<p>"),
+        "{html}"
+    );
     assert!(!html.contains("〔"), "{html}");
 }
 
@@ -1739,29 +1810,46 @@ async fn rank_cards_render_rich_blocks_and_status_fallbacks() {
             .any(|c| c.method == "sendChatAction" && c.body["action"] == json!("typing")),
         "typing action before rank fetch: {calls:?}"
     );
-    let sent = find_rich_send(&calls).expect("rookie rich status card");
-    let html = rich_html(sent);
-    assert!(html.starts_with("<h3>近期出道女优</h3>"), "{html}");
     assert!(
-        html.contains("<p>暂时无法获取新人名单，请稍后重试。</p>"),
+        !calls.iter().any(|c| c.method == "sendRichMessage"),
+        "rookie status should be plain HTML: {calls:?}"
+    );
+    let sent = find_plain_send(&calls).expect("rookie plain HTML status card");
+    let html = html_text(sent);
+    assert!(html.starts_with("<b>🌱 近期出道女优</b>"), "{html}");
+    assert!(
+        html.contains("⚠️ 暂时无法获取新人名单，请稍后重试。"),
         "{html}"
     );
     assert!(
-        html.ends_with("<footer>来源：AV女優データ帳 · 第 1 页</footer>"),
+        html.ends_with("⚠️ 暂时无法获取新人名单，请稍后重试。"),
         "{html}"
     );
-    assert!(!html.contains("〔") && !html.contains("<code>"), "{html}");
+    assert!(
+        html.contains("<i>📄 来源：AV女優データ帳 · 第 1 页</i>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("〔")
+            && !html.contains("<code>")
+            && !html.contains("<h3>")
+            && !html.contains("<footer>"),
+        "{html}"
+    );
     let kb = &sent.body["reply_markup"]["inline_keyboard"];
-    assert_eq!(kb[0][0]["text"], json!("重试"));
+    assert_eq!(kb[0][0]["text"], json!("🔄 重试"));
     assert_eq!(
         kb[0][0]["callback_data"],
         json!("nav:page:rookie:page:1:limit:20")
     );
-    assert_eq!(kb[1][0]["text"], json!("热门榜"));
+    assert_eq!(kb[1][0]["text"], json!("🏆 热门榜"));
     assert_eq!(kb[1][1]["text"], json!("主菜单"));
 
-    // Hot ranking: cached source page renders the rich card with the cached note
-    // inserted right after the title.
+    // Hot ranking: cached source page renders the plain HTML card. The cached
+    // note is only added when the handler falls back to a cached page after a
+    // fetch miss (UI: `insert_note_after_title`, covered by the rank.rs unit
+    // tests); `get_hot_star_rankings` shares the same cache, so a warm page is
+    // returned directly without the note.
     let cached_stars = vec![
         ActorSearchResult {
             name: "Actress <A>".to_string(),
@@ -1778,24 +1866,39 @@ async fn rank_cards_render_rich_blocks_and_status_fallbacks() {
         .set(&("rank", 20i64, 1i64), json!(cached_stars), None, false);
     dispatch_update(state.clone(), message_update(2, 1001, 1001, 2, "/rank")).await;
     let calls = mock.take();
-    let sent = find_rich_send(&calls).expect("rank rich card");
-    let html = rich_html(sent);
-    assert!(html.starts_with("<h3>热门女优排行榜</h3>"), "{html}");
     assert!(
-        html.contains("</h3>\n\n<p><b>01</b>  <code>Actress &lt;A&gt;</code></p>"),
+        !calls.iter().any(|c| c.method == "sendRichMessage"),
+        "rank card should be plain HTML: {calls:?}"
+    );
+    let sent = find_plain_send(&calls).expect("rank plain HTML card");
+    let html = html_text(sent);
+    assert!(html.starts_with("<b>🏆 热门女优排行榜</b>"), "{html}");
+    assert!(
+        html.contains("<i>📄 来源：JavDb 排行榜 · 第 1 页</i>"),
         "{html}"
     );
     assert!(
-        html.contains("<p><b>02</b>  <code>Actress B</code></p>"),
+        html.contains("<b>01</b>  <code>Actress &lt;A&gt;</code>"),
+        "{html}"
+    );
+    assert!(html.contains("<b>02</b>  <code>Actress B</code>"), "{html}");
+    assert!(
+        html.ends_with("<i>💡 回复序号可查看资料（群聊请回复榜单消息）</i>\n\n<i>📄 来源：JavDb 排行榜 · 第 1 页</i>"),
         "{html}"
     );
     assert!(
-        html.ends_with("<p>回复序号可查看资料（群聊请回复榜单消息）</p>\n\n<footer>来源：JavDb 排行榜 · 第 1 页</footer>"),
+        !html.contains("💾"),
+        "warm cache serves the page directly: {html}"
+    );
+    assert!(
+        !html.contains("〔")
+            && !html.contains("<h3>")
+            && !html.contains("<footer>")
+            && !html.contains("<p>"),
         "{html}"
     );
-    assert!(!html.contains("〔"), "{html}");
 
-    // Pagination callback edits the active rich card in place.
+    // Pagination callback edits the active plain HTML card in place.
     let token = state.callback.act_callback_data("magnet", "SSIS-123");
     let _ = token;
     let rank_msg = state
@@ -1822,9 +1925,18 @@ async fn rank_cards_render_rich_blocks_and_status_fallbacks() {
             .any(|c| c.method == "sendChatAction" && c.body["action"] == json!("typing")),
         "typing action before callback rank fetch: {calls:?}"
     );
-    let edited = find_rich_edit(&calls).expect("rank rich edit");
-    let html = rich_html(edited);
-    assert!(html.starts_with("<h3>热门女优排行榜</h3>"), "{html}");
+    assert!(
+        !calls.iter().any(|c| c.method == "sendRichMessage"
+            || (c.method == "editMessageText" && c.body.get("rich_message").is_some())),
+        "rank callback should edit plain HTML: {calls:?}"
+    );
+    let edited = find_plain_edit(&calls).expect("rank plain HTML edit");
+    let html = html_text(edited);
+    assert!(html.starts_with("<b>🏆 热门女优排行榜</b>"), "{html}");
+    assert!(
+        !html.contains("<h3>") && !html.contains("<footer>"),
+        "{html}"
+    );
 }
 
 #[tokio::test]
@@ -1880,24 +1992,32 @@ async fn magnet_cards_render_rich_blocks_with_notes() {
             .any(|c| c.method == "sendChatAction" && c.body["action"] == json!("typing")),
         "typing action before magnet lookup: {calls:?}"
     );
-    let sent = find_rich_send(&calls).expect("magnet rich reply");
-    let html = rich_html(sent);
-    assert!(html.starts_with("<h3>磁力搜索</h3>"), "{html}");
     assert!(
-        html.contains("</h3>\n\n<p><i>以下为最近一次缓存结果</i></p>\n\n<p><b>SSIS-123</b></p>"),
+        !calls.iter().any(|c| c.method == "sendRichMessage"),
+        "magnet reply should be plain HTML: {calls:?}"
+    );
+    let sent = find_plain_send(&calls).expect("magnet plain HTML reply");
+    let html = html_text(sent);
+    assert!(html.starts_with("<b>🧲 磁力搜索</b>"), "{html}");
+    assert!(html.contains("🔍 <b>SSIS-123</b>"), "{html}");
+    assert!(
+        html.contains("<b>🧲 磁力搜索</b>\n<i>💾 以下为最近一次缓存结果</i>\n\n🔍 <b>SSIS-123</b>"),
         "{html}"
     );
     assert!(
-        html.contains("<p><code>01</code>  <b>SSIS-123 Title</b></p>"),
+        html.contains("🎯 <b>01</b>  <b>SSIS-123 Title</b>"),
         "{html}"
     );
     assert!(
-        html.contains("<p>1.2GB · 中字 · 做种 12<br><code>magnet:?xt=urn:btih:ABC</code></p>"),
+        html.contains("📦 1.2GB · 💬 中字 · 🌱 做种 12\n<code>magnet:?xt=urn:btih:ABC</code>"),
         "{html}"
     );
+    assert!(html.ends_with("<i>📡 数据来源：javbus</i>"), "{html}");
     assert!(
-        html.ends_with("<footer>数据来源：javbus</footer>"),
+        !html.contains("〔")
+            && !html.contains("<h3>")
+            && !html.contains("<footer>")
+            && !html.contains("<p>"),
         "{html}"
     );
-    assert!(!html.contains("〔"), "{html}");
 }

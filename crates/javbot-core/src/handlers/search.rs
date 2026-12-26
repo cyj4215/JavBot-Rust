@@ -769,8 +769,8 @@ mod tests {
         assert_eq!(calls[0].0, "editMessageText");
         assert_eq!(calls[0].1["message_id"], json!(6));
         let html = calls[0].1["rich_message"]["html"].as_str().unwrap();
-        assert!(html.starts_with("<h3>搜索</h3>"), "{html}");
-        assert!(html.contains("<p>查询失败，请稍后再试。</p>"), "{html}");
+        assert!(html.starts_with("<h3>🔍 搜索</h3>"), "{html}");
+        assert!(html.contains("<p>⚠️ 查询失败，请稍后再试。</p>"), "{html}");
         assert!(!html.contains("〔"), "{html}");
         assert!(calls[0].1.get("text").is_none());
         let kb = &calls[0].1["reply_markup"]["inline_keyboard"];
@@ -785,6 +785,6 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "sendRichMessage");
         let html = calls[0].1["rich_message"]["html"].as_str().unwrap();
-        assert!(html.starts_with("<h3>SEARCH</h3>"), "{html}");
+        assert!(html.starts_with("<h3>🔍 SEARCH</h3>"), "{html}");
     }
 }

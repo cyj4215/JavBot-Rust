@@ -91,11 +91,14 @@ fn render_history_page(
     let mut keyboard: Vec<Vec<InlineKeyboardButton>> = Vec::new();
     for query in &page_queries {
         let name = &query.actress_name;
-        let btn_label = if name.chars().count() > 14 {
+        // Reserve the "🔍 " prefix outside the 14-character truncation limit
+        // so the button stays compact and the search affordance is visible.
+        let short = if name.chars().count() > 14 {
             format!("{}…", take_chars(name, 14))
         } else {
             name.clone()
         };
+        let btn_label = format!("🔍 {short}");
         let data = format!("{name}|{page}");
         keyboard.push(vec![InlineKeyboardButton::callback(
             btn_label,
@@ -209,5 +212,104 @@ pub async fn hist_action(state: &Arc<AppState>, update: &Update, q: &CallbackQue
         .await
     {
         tracing::error!("history action failed: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn state_with_queries(dir: &tempfile::TempDir) -> Arc<AppState> {
+        let cfg = crate::config::BotConfig::test_default(
+            dir.path().join("h.db").to_string_lossy().into_owned(),
+        );
+        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
+        state.favorites.sync_user(7, None, None, None).await;
+        assert!(state.favorites.record_favorite_query(7, "三上悠亚").await);
+        assert!(
+            state
+                .favorites
+                .record_favorite_query(7, "一二三四五六七八九十一二三四五六七八九十")
+                .await
+        );
+        state
+    }
+
+    #[tokio::test]
+    async fn history_buttons_prefix_search_emoji_outside_truncation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = state_with_queries(&dir).await;
+        let trans = make_translator(&state, "zh_CN");
+        let t: TranslateFn<'_> = &trans;
+        let queries = load_history(&state, 7).await;
+        assert_eq!(queries.len(), 2);
+        let (text, keyboard) = render_history_page(&state, &queries, 1, queries.len() as i64, t);
+        assert!(text.starts_with("<h3>🕘 最近搜索</h3>"), "{text}");
+        assert!(text.contains("<p><i>📊 共 2 条记录</i></p>"), "{text}");
+        assert!(
+            text.contains("<footer>💡 <i>点按下方关键词重新查询</i></footer>"),
+            "{text}"
+        );
+        // Buttons: 三上悠亚 and truncated 14-char name, both prefixed with 🔍.
+        let labels: Vec<String> = keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter(|b| {
+                b.callback_data
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with("act:search:"))
+            })
+            .map(|b| b.text.clone())
+            .collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(
+            labels.iter().all(|label| label.starts_with("🔍 ")),
+            "{labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "🔍 一二三四五六七八九十一二三四…"),
+            "{labels:?}"
+        );
+        let long_label = labels
+            .iter()
+            .find(|label| label.contains('…'))
+            .expect("long name label");
+        assert_eq!(
+            long_label.chars().count(),
+            17,
+            "🔍 + 14 chars + …: {long_label}"
+        );
+        let callbacks: Vec<&str> = keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| b.callback_data.as_deref())
+            .collect();
+        assert!(
+            callbacks.iter().any(|data| data.starts_with("act:search:")),
+            "{callbacks:?}"
+        );
+        assert!(callbacks.contains(&"nav:page:menu"), "{callbacks:?}");
+    }
+
+    #[tokio::test]
+    async fn history_empty_card_keeps_emoji_and_empty_keyboard() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = crate::config::BotConfig::test_default(
+            dir.path().join("h2.db").to_string_lossy().into_owned(),
+        );
+        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
+        let trans = make_translator(&state, "zh_CN");
+        let t: TranslateFn<'_> = &trans;
+        let (text, keyboard) = empty_history_view(&state, "zh_CN", t);
+        assert!(text.starts_with("<h3>🕘 最近搜索</h3>"), "{text}");
+        assert!(
+            text.contains("<p>🕘 暂无搜索历史。</p><p>💡 使用 /s 查询女优"),
+            "{text}"
+        );
+        assert_eq!(keyboard.inline_keyboard[0][0].text, "🔍 搜索女优");
     }
 }

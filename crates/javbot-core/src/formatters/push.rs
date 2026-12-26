@@ -1,7 +1,5 @@
 use crate::callback::CallbackStore;
-use crate::formatters::ui::{
-    TranslateFn, join_blocks, join_meta, rich_footer, rich_para, rich_title, truncate_chars,
-};
+use crate::formatters::ui::{TranslateFn, join_meta, truncate_chars};
 use crate::models::MergedWork;
 use crate::navigation::encode_nav;
 use crate::telegram::types::{InlineKeyboardButton, InlineKeyboardMarkup};
@@ -62,11 +60,12 @@ pub fn format_push_notification(
     let title_raw: String = work.title.trim().chars().take(TITLE_MAX).collect();
     let date = work.date.trim();
 
-    // Title-first: bold heading, then actress name and work code; no shelf tag.
+    // Title-first: bold heading, then the work code with 🎬 and the actress
+    // name with 👩 (same forms as digest/report); no shelf tag.
     let mut lines = vec![
         format!("<b>{}</b>", t("push_title", &[])),
-        format!("<b>{}</b>", escape_html(actress_name)),
-        format!("<b><code>{}</code></b>", escape_html(&av_id)),
+        format!("<b>🎬 {}</b>", escape_html(&av_id)),
+        format!("<b>👩 {}</b>", escape_html(actress_name)),
     ];
     if !title_raw.is_empty() {
         lines.push(format!(
@@ -75,7 +74,7 @@ pub fn format_push_notification(
         ));
     }
     if !date.is_empty() && date != UNKNOWN_DATE {
-        lines.push(format!("<i>{}</i>", escape_html(date)));
+        lines.push(format!("<i>📅 {}</i>", escape_html(date)));
     }
 
     let magnets: Vec<&crate::models::MagnetLink> = work
@@ -156,10 +155,10 @@ struct DigestGroup<'a> {
     works: Vec<&'a MergedWork>,
 }
 
-/// Build the daily digest index card: title first, one numbered paragraph per
-/// favorite actress or subscribed series with a `<br>`-joined work line per
-/// work, and a footer hint above a two-column magnet keyboard with the
-/// collection/menu row.
+/// Build the daily digest index card as plain HTML (copyable `<code>` work
+/// ids): title, subtitle, one numbered group per favorite actress or
+/// subscribed series with one work line per work, and a hint above a
+/// two-column magnet keyboard with the collection/menu row.
 pub fn format_digest(
     items: &[DigestItem],
     date_label: &str,
@@ -199,7 +198,11 @@ pub fn format_digest(
         .filter(|group| group.source_type == "series")
         .count();
 
-    let mut meta = vec![date_label.trim().to_string()];
+    let mut meta: Vec<String> = Vec::new();
+    let date_label = date_label.trim();
+    if !date_label.is_empty() {
+        meta.push(format!("📅 {date_label}"));
+    }
     if favorite_groups > 0 {
         meta.push(t(
             "push_digest_actress_count",
@@ -211,12 +214,12 @@ pub fn format_digest(
     }
     let meta = join_meta(&meta);
 
-    let mut blocks = vec![rich_title(&t(
-        "push_digest_title",
-        &[&items.len().to_string()],
-    ))];
+    let mut blocks = vec![format!(
+        "<b>{}</b>",
+        t("push_digest_title", &[&items.len().to_string()])
+    )];
     if !meta.is_empty() {
-        blocks.push(rich_para(&format!("<i>{meta}</i>")));
+        blocks.push(format!("<i>{meta}</i>"));
     }
 
     let mut buttons: Vec<InlineKeyboardButton> = Vec::new();
@@ -225,10 +228,13 @@ pub fn format_digest(
             let name = truncate_chars(group.source_name.trim(), DIGEST_GROUP_SERIES_MAX);
             escape_html(&t("push_digest_series_group", &[&name]))
         } else {
-            escape_html(&truncate_chars(
-                group.source_name.trim(),
-                DIGEST_GROUP_ACTRESS_MAX,
-            ))
+            format!(
+                "👩 {}",
+                escape_html(&truncate_chars(
+                    group.source_name.trim(),
+                    DIGEST_GROUP_ACTRESS_MAX,
+                ))
+            )
         };
         let mut group_body = format!("<b>{:02}</b>  <b>{label}</b>", index + 1);
 
@@ -239,10 +245,10 @@ pub fn format_digest(
             } else {
                 truncate_chars(raw_id, DIGEST_ID_MAX)
             };
-            let mut segments = vec![format!("<code>{}</code>", escape_html(&id_label))];
+            let mut segments = vec![format!("🎬 <code>{}</code>", escape_html(&id_label))];
             if let Some(date) = digest_work_date(work) {
                 segments.push(format!(
-                    "<i>{}</i>",
+                    "📅 {}",
                     escape_html(&truncate_chars(&date, DIGEST_DATE_MAX))
                 ));
             }
@@ -250,7 +256,7 @@ pub fn format_digest(
             if !raw_title.is_empty() {
                 segments.push(escape_html(&truncate_chars(raw_title, DIGEST_TITLE_MAX)));
             }
-            group_body.push_str("<br>");
+            group_body.push('\n');
             group_body.push_str(&segments.join("  "));
 
             let av_id = work.id.trim();
@@ -259,10 +265,10 @@ pub fn format_digest(
                 callback.act_callback_data("magnet", av_id),
             ));
         }
-        blocks.push(rich_para(&group_body));
+        blocks.push(group_body);
     }
 
-    blocks.push(rich_footer(&t("push_digest_hint", &[])));
+    blocks.push(format!("<i>{}</i>", t("push_digest_hint", &[])));
 
     let mut keyboard_rows: Vec<Vec<InlineKeyboardButton>> =
         buttons.chunks(2).map(|chunk| chunk.to_vec()).collect();
@@ -272,7 +278,7 @@ pub fn format_digest(
     ]);
 
     (
-        join_blocks(&blocks),
+        blocks.join("\n\n"),
         InlineKeyboardMarkup::new(keyboard_rows),
     )
 }
@@ -284,21 +290,21 @@ mod tests {
 
     fn tf(key: &str, args: &[&str]) -> String {
         let template = match key {
-            "push_title" => "NEW",
+            "push_title" => "📬 NEW",
             "push_unknown" => "?",
 
-            "push_digest_title" => "DIGEST {}",
-            "push_digest_actress_count" => "{} actresses",
-            "push_digest_series_count" => "{} series",
-            "push_digest_series_group" => "SERIES {}",
-            "push_digest_hint" => "HINT",
+            "push_digest_title" => "📬 DIGEST {}",
+            "push_digest_actress_count" => "👩 {} actresses",
+            "push_digest_series_count" => "📺 {} series",
+            "push_digest_series_group" => "📺 SERIES {}",
+            "push_digest_hint" => "💡 HINT",
             "menu_collection" => "COLLECTION",
             "nav_menu" => "MENU",
-            "push_detail_btn" => "DETAIL",
+            "push_detail_btn" => "📄 DETAIL",
             "search_magnet_for" => "MAG {}",
-            "push_query_btn" => "Q {}",
-            "push_magnet_hdr" => "MAGNETS",
-            "push_magnet_more" => "+{}",
+            "push_query_btn" => "🔍 Q {}",
+            "push_magnet_hdr" => "🧲 MAGNETS",
+            "push_magnet_more" => "🧲 +{}",
             other => other,
         };
         let mut out = template.to_string();
@@ -329,7 +335,7 @@ mod tests {
         let (caption, kb) = format_push_notification("TestActress", &work, &store, &tf);
         assert_eq!(
             caption,
-            "<b>NEW</b>\n<b>TestActress</b>\n<b><code>TEST-001</code></b>\n<blockquote>Test Title</blockquote>\n<i>2026-07-01</i>"
+            "<b>📬 NEW</b>\n<b>🎬 TEST-001</b>\n<b>👩 TestActress</b>\n<blockquote>Test Title</blockquote>\n<i>📅 2026-07-01</i>"
         );
         let detail_row = &kb.inline_keyboard[0];
         assert_eq!(detail_row.len(), 2);
@@ -412,7 +418,7 @@ mod tests {
             ..Default::default()
         };
         let (caption, kb) = format_push_notification("TestActress", &unknown, &store, &tf);
-        assert!(caption.contains("<code>?</code>"));
+        assert!(caption.contains("<b>🎬 ?</b>"));
         assert!(!caption.contains("2026"));
         assert!(!caption.contains("<blockquote>"));
         assert_eq!(kb.inline_keyboard[0].len(), 1);
@@ -509,8 +515,9 @@ mod tests {
         let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
         assert_eq!(
             text,
-            "<h3>DIGEST 1</h3>\n\n<p><i>2026-12-22 · 1 actresses</i></p>\n\n<p><b>01</b>  <b>Actress A</b><br><code>SSIS-999</code>  <i>2026-12-21</i>  Title A</p>\n\n<footer>HINT</footer>"
+            "<b>📬 DIGEST 1</b>\n\n<i>📅 2026-12-22 · 👩 1 actresses</i>\n\n<b>01</b>  <b>👩 Actress A</b>\n🎬 <code>SSIS-999</code>  📅 2026-12-21  Title A\n\n<i>💡 HINT</i>"
         );
+        assert!(!text.contains("<h3>") && !text.contains("<footer>") && !text.contains("<p>"));
         assert_eq!(kb.inline_keyboard.len(), 2);
         let work_row = &kb.inline_keyboard[0];
         assert_eq!(work_row.len(), 1);
@@ -554,7 +561,7 @@ mod tests {
         let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
         assert_eq!(
             text,
-            "<h3>DIGEST 4</h3>\n\n<p><i>2026-12-22 · 2 actresses · 1 series</i></p>\n\n<p><b>01</b>  <b>Actress A</b><br><code>FAV-001</code>  <i>2026-12-21</i>  Fav Work</p>\n\n<p><b>02</b>  <b>Actress B</b><br><code>FAV-002</code>  <i>2026-12-19</i>  Second Fav</p>\n\n<p><b>03</b>  <b>SERIES Series X</b><br><code>SER-002</code>  <i>2026-12-20</i>  Series Work<br><code>SER-001</code>  <i>2026-12-18</i>  Older Series Work</p>\n\n<footer>HINT</footer>"
+            "<b>📬 DIGEST 4</b>\n\n<i>📅 2026-12-22 · 👩 2 actresses · 📺 1 series</i>\n\n<b>01</b>  <b>👩 Actress A</b>\n🎬 <code>FAV-001</code>  📅 2026-12-21  Fav Work\n\n<b>02</b>  <b>👩 Actress B</b>\n🎬 <code>FAV-002</code>  📅 2026-12-19  Second Fav\n\n<b>03</b>  <b>📺 SERIES Series X</b>\n🎬 <code>SER-002</code>  📅 2026-12-20  Series Work\n🎬 <code>SER-001</code>  📅 2026-12-18  Older Series Work\n\n<i>💡 HINT</i>"
         );
         assert_eq!(
             work_button_labels(&kb),
@@ -591,7 +598,7 @@ mod tests {
         let body = text.split("\n\n").nth(2).expect("group block");
         assert_eq!(
             body,
-            "<p><b>01</b>  <b>Actress A</b><br><code>W3</code>  <i>2026-12-22</i>  T3<br><code>W6</code>  <i>2026-12-21</i>  T6<br><code>W1</code>  <i>2026-12-20</i>  T1<br><code>W5</code>  <i>2026-12-20</i>  T5<br><code>W2</code>  T2<br><code>W4</code>  T4</p>"
+            "<b>01</b>  <b>👩 Actress A</b>\n🎬 <code>W3</code>  📅 2026-12-22  T3\n🎬 <code>W6</code>  📅 2026-12-21  T6\n🎬 <code>W1</code>  📅 2026-12-20  T1\n🎬 <code>W5</code>  📅 2026-12-20  T5\n🎬 <code>W2</code>  T2\n🎬 <code>W4</code>  T4"
         );
         assert!(!text.contains("未知"));
         assert_eq!(
@@ -619,20 +626,21 @@ mod tests {
             digest_item("series", "S<&>\"3", "SER<&>\"4", "2026-12-20", "ST<&>\"5"),
         ];
         let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
-        assert!(text.contains("<p><b>01</b>  <b>A&amp;B &lt;i&gt;\"Q\"&lt;/i&gt;</b><br>"));
-        assert!(text.contains("<code>ID&lt;&amp;&gt;\"1</code>"));
-        assert!(text.contains("<i>2026-12-21</i>  T&lt;&amp;&gt;\"2&lt;/b&gt;&lt;b&gt;x"));
-        assert!(text.contains("<p><b>02</b>  <b>SERIES S&lt;&amp;&gt;\"3</b><br>"));
-        assert!(text.contains(
-            "<code>SER&lt;&amp;&gt;\"4</code>  <i>2026-12-20</i>  ST&lt;&amp;&gt;\"5</p>"
-        ));
+        assert!(text.contains("<b>01</b>  <b>👩 A&amp;B &lt;i&gt;\"Q\"&lt;/i&gt;</b>\n"));
+        assert!(text.contains("🎬 <code>ID&lt;&amp;&gt;\"1</code>"));
+        assert!(text.contains("📅 2026-12-21  T&lt;&amp;&gt;\"2&lt;/b&gt;&lt;b&gt;x"));
+        assert!(text.contains("<b>02</b>  <b>📺 SERIES S&lt;&amp;&gt;\"3</b>\n"));
+        assert!(
+            text.contains("🎬 <code>SER&lt;&amp;&gt;\"4</code>  📅 2026-12-20  ST&lt;&amp;&gt;\"5")
+        );
         assert!(!text.contains("magnet:"));
         assert!(!text.contains("<i>\"Q\"</i>"));
         assert!(!text.contains("</b><b>x"));
-        // Rich card blocks only: no shelf tag, one code span per work id.
+        // Plain HTML card: no shelf tag, no rich block tags, one code span per work id.
         assert!(!text.contains("〔"));
-        assert!(text.starts_with("<h3>"));
-        assert!(text.ends_with("<footer>HINT</footer>"));
+        assert!(text.starts_with("<b>📬 DIGEST 2</b>"));
+        assert!(text.ends_with("<i>💡 HINT</i>"));
+        assert!(!text.contains("<h3>") && !text.contains("<footer>") && !text.contains("<p>"));
         assert_eq!(text.matches("<code>").count(), 2);
         assert_eq!(magnet_ids(&store, &kb), vec!["ID<&>\"1", "SER<&>\"4"]);
     }
@@ -657,16 +665,16 @@ mod tests {
         ];
         let (text, kb) = format_digest(&items, "2026-12-22", &store, &tf);
         let actress_label = format!("{}…", "N".repeat(29));
-        let series_label = format!("SERIES {}…", "S".repeat(23));
+        let series_label = format!("📺 SERIES {}…", "S".repeat(23));
         let id_label = format!("{}…", "I".repeat(23));
         let title_label = format!("{}…", "T".repeat(47));
         let series_id_label = format!("{}…", "J".repeat(23));
-        assert!(text.contains(&format!("<p><b>01</b>  <b>{actress_label}</b><br>")));
-        assert!(text.contains(&format!("<p><b>02</b>  <b>{series_label}</b><br>")));
+        assert!(text.contains(&format!("<b>01</b>  <b>👩 {actress_label}</b>\n")));
+        assert!(text.contains(&format!("<b>02</b>  <b>{series_label}</b>\n")));
         assert!(text.contains(&format!(
-            "<code>{id_label}</code>  <i>2026-12-21</i>  {title_label}"
+            "🎬 <code>{id_label}</code>  📅 2026-12-21  {title_label}"
         )));
-        assert!(text.contains(&format!("<br><code>{series_id_label}</code></p>")));
+        assert!(text.contains(&format!("\n🎬 <code>{series_id_label}</code>")));
         assert!(!text.contains(&long_actress));
         assert!(!text.contains(&long_series));
         assert!(!text.contains(&long_id));
@@ -682,7 +690,7 @@ mod tests {
         let (text, kb) = format_digest(&items, "", &store, &tf);
         assert_eq!(
             text,
-            "<h3>DIGEST 1</h3>\n\n<p><i>1 actresses</i></p>\n\n<p><b>01</b>  <b>Actress A</b><br><code>?</code></p>\n\n<footer>HINT</footer>"
+            "<b>📬 DIGEST 1</b>\n\n<i>👩 1 actresses</i>\n\n<b>01</b>  <b>👩 Actress A</b>\n🎬 <code>?</code>\n\n<i>💡 HINT</i>"
         );
         assert_eq!(kb.inline_keyboard.len(), 2);
         let button = &kb.inline_keyboard[0][0];
@@ -710,7 +718,7 @@ mod tests {
             "Work",
         )];
         let (text, _kb) = format_digest(&items, "2026-12-22", &store, &tf);
-        assert!(text.contains("<p><i>2026-12-22 · 1 series</i></p>"));
+        assert!(text.contains("<i>📅 2026-12-22 · 📺 1 series</i>"));
         assert!(!text.contains("actresses"));
     }
 
@@ -726,14 +734,14 @@ mod tests {
         let (text, kb) = format_digest(&items, "2026-12-22", &store, &zh);
         assert_eq!(
             text,
-            "<h3>今日新作 · 2 部</h3>\n\n<p><i>2026-12-22 · 1 位女优 · 1 个系列</i></p>\n\n<p><b>01</b>  <b>三上悠亜</b><br><code>SSIS-001</code>  <i>2026-12-21</i>  作品一</p>\n\n<p><b>02</b>  <b>系列 · 系列A</b><br><code>SER-001</code>  <i>2026-12-20</i>  作品二</p>\n\n<footer>点按下方「磁力 番号」查看链接。</footer>"
+            "<b>📬 今日新作 · 2 部</b>\n\n<i>📅 2026-12-22 · 👩 1 位女优 · 📺 1 个系列</i>\n\n<b>01</b>  <b>👩 三上悠亜</b>\n🎬 <code>SSIS-001</code>  📅 2026-12-21  作品一\n\n<b>02</b>  <b>📺 系列 · 系列A</b>\n🎬 <code>SER-001</code>  📅 2026-12-20  作品二\n\n<i>💡 点按下方「磁力 番号」查看链接。</i>"
         );
         assert_eq!(
             work_button_labels(&kb),
-            vec!["磁力 SSIS-001", "磁力 SER-001"]
+            vec!["🧲 磁力 SSIS-001", "🧲 磁力 SER-001"]
         );
         let footer = kb.inline_keyboard.last().unwrap();
-        assert_eq!(footer[0].text, "收藏");
+        assert_eq!(footer[0].text, "⭐ 收藏");
         assert_eq!(footer[0].callback_data.as_deref(), Some("hub:collection"));
         assert_eq!(footer[1].text, "主菜单");
         assert_eq!(footer[1].callback_data.as_deref(), Some("nav:page:menu"));
@@ -745,7 +753,7 @@ mod tests {
         let (text, kb) = format_digest(&[], "2026-12-22", &store, &tf);
         assert_eq!(
             text,
-            "<h3>DIGEST 0</h3>\n\n<p><i>2026-12-22</i></p>\n\n<footer>HINT</footer>"
+            "<b>📬 DIGEST 0</b>\n\n<i>📅 2026-12-22</i>\n\n<i>💡 HINT</i>"
         );
         assert_eq!(kb.inline_keyboard.len(), 1);
         assert_eq!(kb.inline_keyboard[0].len(), 2);
@@ -763,7 +771,7 @@ mod tests {
         )];
         let (text, _kb) = format_digest(&items, "<b>2026-12-22</b>", &store, &tf);
         assert!(
-            text.contains("<p><i><b>2026-12-22</b> · 1 actresses</i></p>"),
+            text.contains("<i>📅 <b>2026-12-22</b> · 👩 1 actresses</i>"),
             "{text}"
         );
         assert!(text.chars().count() < 4096);

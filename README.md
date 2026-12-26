@@ -39,7 +39,7 @@ JavBot-Rust 是一个纯 Rust 实现的 Telegram JAV 女优信息查询机器人
 | 🌐 多语言 | 中文 / English / 日本語，默认跟随 Telegram 客户端语言 |
 | 🔒 安全回调 | HMAC-SHA256 签名、单次/可重用动作令牌、7 天 TTL、JSON 回调存储持久化 |
 | 🩺 运维能力 | `javbot healthcheck` 检查配置/SQLite/心跳；`/admin` 查看缓存、性能、数据源与错误报告 |
-| 🧭 交互界面 | v3「Telegram 原生卡片」：文字卡片走 Rich Messages（标题先行 `<h3>` + 导语/内容 + `<footer>` 小字，帮助与长列表用 `<details>` 折叠，统计用两列表格），照片 caption 保持普通 HTML（标题 `<b>`，≤1024 字符）；按钮带 `primary`/`success`/`danger` 语义色与 `disabled` 选中态，长耗时操作前显示 typing；无装饰 emoji；主菜单为搜索女优/发现/收藏/设置四个模块入口，具体动作由所在页面承担 |
+| 🧭 交互界面 | v3「Telegram 原生卡片」：纯展示文字卡走 Rich Messages（标题先行 `<h3>` + 导语/内容 + `<footer>` 小字，帮助与长列表用 `<details>` 折叠，统计用两列表格）；含可复制字段（人名/番号/磁力串/日志）的卡片走普通 HTML（`sendMessage` HTML / 照片 caption，≤1024 字符），Rich 卡片不放 `<code>`；每张卡标题/标签前 1 个三语一致的语义 emoji，不用于返回/主菜单/翻页等导航按钮；按钮带 `primary`/`success`/`danger` 语义色与 `disabled` 选中态，长耗时操作前显示 typing；主菜单为搜索女优/发现/收藏/设置四个模块入口 |
 
 ## 系统要求
 
@@ -143,7 +143,7 @@ javbot --env-file /dev/null serve   # 忽略本地 .env（仍读取进程环境�
 
 ### 界面与导航
 
-- **视觉语言（v3，2026-12-26）**：每张卡片标题先行——文字卡片用 Rich Messages（`<h3>` 标题 + 导语/内容 `<p>` + 最多一块 `<footer>` 小字），照片卡片 caption 继续用普通 HTML（`<b>` 标题，≤1024 字符，超限回退文本）；`01` 编号条目保留，分隔以留白为主，不使用装饰 emoji。帮助命令分组与长列表用 `<details>` 折叠，统计用两列表格；主行动用 `primary`（每屏最多 1 个）、正向/激活状态用 `success`、移除类用 `danger` 且单独成行，当前选中项用 `disabled`（不可点击）。长耗时网络操作前会发送 typing 状态；启动时按三语设置机器人短描述与描述。设计依据见 [docs/ui-redesign-v3.md](docs/ui-redesign-v3.md)，完整规则见 [DESIGN.md](DESIGN.md)。
+- **视觉语言（v3，2026-12-26）**：每张卡片标题先行——纯展示文字卡片用 Rich Messages（`<h3>` 标题 + 导语/内容 `<p>` + 最多一块 `<footer>` 小字），照片卡片 caption 与含可复制字段（人名/番号/磁力串/日志）的卡片用普通 HTML（`<b>` 标题，caption ≤1024 字符，超限回退文本），Rich 卡片内不放 `<code>` 制造可复制假象；`01` 编号条目保留，分隔以留白为主。每张卡片标题 / 元信息标签 / 状态行前放 1 个语义 emoji（🏆 热门 / 🌱 新人 / 🧲 磁力 / 👩 女优 / 🎬 作品 / 📺 系列 / ⭐ 收藏 / 📬 推送汇总 / 📋 报告 / 🕘 历史 / ⚙️ 设置 / 📖 帮助 / 📊 统计 / 🔍 搜索 / 🆔 番号 / 📅 日期 / ❌ 无结果 / ⚠️ 失败 / 💡 提示 / 🔄 重试 等，三语一致，不用于返回/主菜单/翻页等导航按钮，对照表见 `DESIGN.md`）。帮助命令分组与长列表用 `<details>` 折叠，统计用两列表格；主行动用 `primary`（每屏最多 1 个）、正向/激活状态用 `success`、移除类用 `danger` 且单独成行，当前选中项用 `disabled`（不可点击）。长耗时网络操作前会发送 typing 状态；启动时按三语设置机器人短描述与描述。设计依据见 [docs/ui-redesign-v3.md](docs/ui-redesign-v3.md)，完整规则见 [DESIGN.md](DESIGN.md)。
 - **主菜单**：`/start` 为 2×2 四入口：搜索女优 / 发现、收藏 / 设置。主菜单不再罗列全部功能，具体动作由所在页面承担。
 - **发现页**：只放热门榜与新人榜；热门榜默认发送带「查看资料」按钮的头像照片卡，新人榜显示出道日与作品数并同样支持头像卡；两个榜单可互相切换。
 - **收藏页**：聚合我的收藏、收藏新作、系列订阅、导出收藏；收藏新作结束后提供「重新查询 / 返回收藏 / 主菜单」等返回选项。
@@ -289,7 +289,7 @@ cargo build --workspace --release
 
 ### 界面文案预览
 
-`crates/javbot-core/examples/ui_preview.rs` 使用真实 `zh_CN` / `en_US` / `ja_JP` 翻译和三语数据打印资料卡、即时推送卡、每日汇总、3 日收藏报告、磁力卡、收藏卡与榜单卡（v3 输出的实际格式），便于改文案和界面结构时做快速目检：
+`crates/javbot-core/examples/ui_preview.rs` 使用真实 `zh_CN` / `en_US` / `ja_JP` 翻译和三语数据打印资料卡、即时推送卡、每日汇总、3 日收藏报告、磁力卡、收藏卡、榜单卡、主菜单、发现、收藏、搜索提示、磁力引导、帮助、设置与启动消息（v3 输出与语义 emoji 的实际格式），便于改文案和界面结构时做快速目检：
 
 ```bash
 cargo run -p javbot-core --example ui_preview

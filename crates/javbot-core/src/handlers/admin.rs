@@ -1,6 +1,5 @@
 use crate::activity::SessionForm;
 use crate::app::AppState;
-use crate::formatters::ui::{join_blocks, rich_heading, rich_para, rich_title};
 use crate::navigation::encode_nav;
 use crate::telegram::{InlineKeyboardButton, InlineKeyboardMarkup, Message, Update};
 use crate::util::html::escape_html;
@@ -23,12 +22,8 @@ async fn collect_health_text(state: &Arc<AppState>) -> String {
     let tf = |key: &str, args: &[&str]| state.service.i18n.tf(key, lang, args);
 
     let mut blocks = vec![
-        rich_title(&t("admin_title")),
-        rich_para(&format!(
-            "<b>{}</b>  {}",
-            t("admin_uptime"),
-            format_uptime(state)
-        )),
+        format!("<b>{}</b>", t("admin_title")),
+        format!("<b>{}</b>  {}", t("admin_uptime"), format_uptime(state)),
     ];
 
     let mut cache_lines: Vec<String> = Vec::new();
@@ -134,11 +129,11 @@ async fn collect_health_text(state: &Arc<AppState>) -> String {
     }
     results_push_section(&mut blocks, &t, "admin_logs_hdr", &log_lines);
 
-    join_blocks(&blocks)
+    blocks.join("\n\n")
 }
 
-/// Append one health section: `<h4>` heading followed by a single `<p>` body
-/// whose lines are joined with `<br>`.
+/// Append one health section: a bold heading line followed by a body block
+/// whose lines are joined with real newlines (plain HTML).
 fn results_push_section(
     blocks: &mut Vec<String>,
     t: &dyn Fn(&str) -> String,
@@ -148,8 +143,8 @@ fn results_push_section(
     if lines.is_empty() {
         return;
     }
-    blocks.push(rich_heading(&t(header_key)));
-    blocks.push(rich_para(&lines.join("<br>")));
+    blocks.push(format!("<b>{}</b>", t(header_key)));
+    blocks.push(lines.join("\n"));
 }
 
 pub async fn admin_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, _args: &[String]) {
@@ -188,7 +183,7 @@ pub async fn admin_cmd(state: &Arc<AppState>, update: &Update, msg: &Message, _a
             &state.telegram,
             msg,
             user.id,
-            SessionForm::Rich,
+            SessionForm::Text,
             &result,
             None,
             Some(&keyboard),
@@ -209,34 +204,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn health_text_uses_rich_title_headings_paragraphs_and_no_shelf_tag() {
+    async fn health_text_uses_plain_html_headings_and_no_shelf_tag() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = crate::config::BotConfig::test_default(
             dir.path().join("admin.db").to_string_lossy().into_owned(),
         );
         let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
         let text = collect_health_text(&state).await;
-        assert!(text.starts_with("<h3>健康状态</h3>"), "text={text}");
+        assert!(text.starts_with("<b>🩺 健康状态</b>"), "text={text}");
         assert!(!text.contains("〔"), "no shelf tag: {text}");
         assert!(!text.contains("〔 健康状态 〕"), "{text}");
-        assert!(text.contains("<p><b>运行时长</b>  "), "text={text}");
-        assert!(text.contains("<h4>SQLite</h4>"), "text={text}");
+        assert!(text.contains("<b>运行时长</b>  "), "text={text}");
+        assert!(text.contains("<b>🗄️ SQLite</b>"), "text={text}");
+        assert!(text.contains("SELECT 1: 正常\n搜索缓存: "), "text={text}");
+        assert!(text.contains("<b>🔐 回调存储</b>"), "text={text}");
+        assert!(text.contains("有效条目: "), "text={text}");
+        assert!(text.contains("<b>⚠️ 最近错误</b>"), "text={text}");
+        assert!(text.contains("无错误"), "text={text}");
+        // Plain HTML: no rich block tags, sections separated by blank lines.
         assert!(
-            text.contains("<p>SELECT 1: 正常<br>搜索缓存: "),
+            !text.contains("<h3>") && !text.contains("<h4>") && !text.contains("<p>"),
             "text={text}"
         );
-        assert!(text.contains("<h4>回调存储</h4>"), "text={text}");
-        assert!(text.contains("有效条目: "), "text={text}");
-        assert!(text.contains("<h4>最近错误</h4>"), "text={text}");
-        assert!(text.contains("<p>无错误</p>"), "text={text}");
-        // Block tags are only separated by blank lines; no stray raw newline merges fields.
-        let stripped = text
-            .replace("</p>\n\n", "")
-            .replace("</h4>\n\n", "")
-            .replace("</h3>\n\n", "");
-        assert!(
-            !stripped.contains('\n'),
-            "unexpected raw newline inside a block: {text}"
-        );
+        assert!(text.contains("<b>📦 缓存</b>"), "text={text}");
+        assert!(text.contains("<b>⚡ 响应速度</b>"), "text={text}");
+        assert!(text.contains("<b>🌐 数据源</b>"), "text={text}");
     }
 }

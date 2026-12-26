@@ -249,12 +249,12 @@ pub fn render_favorite_card(
     let created = timefmt::fmt_date(fav.created_at.as_deref());
     let last_query = timefmt::fmt_date(last_query_map.get(&fav.actress_name).map(|s| s.as_str()));
 
-    // Title-first: the escaped name leads, with the position in italics.
+    // Title-first: the escaped name leads with the semantic 👩 prefix, position in italics.
     let position_label = t("fav_position", &[&position.to_string(), &total.to_string()]);
     let mut lines = vec![if position_label.is_empty() {
-        format!("<b>{name}</b>")
+        format!("<b>👩 {name}</b>")
     } else {
-        format!("<b>{name}</b>  <i>{}</i>", escape_html(&position_label))
+        format!("<b>👩 {name}</b>  <i>{}</i>", escape_html(&position_label))
     }];
 
     let mut badges: Vec<String> = Vec::new();
@@ -275,7 +275,7 @@ pub fn render_favorite_card(
 
     let alias = primary_alias(&fav.actress_name, &info.aliases);
     if !alias.is_empty() {
-        lines.push(format!("<i>{}</i>", escape_html(&alias)));
+        lines.push(format!("<i>✨ {}</i>", escape_html(&alias)));
     }
 
     let personal = join_meta(&[
@@ -615,7 +615,7 @@ mod tests {
             &tf,
         );
         assert!(
-            text.starts_with("<b>青空ひかり</b>  <i>fav_position:1/3</i>"),
+            text.starts_with("<b>👩 青空ひかり</b>  <i>fav_position:1/3</i>"),
             "{text}"
         );
         assert!(
@@ -624,7 +624,7 @@ mod tests {
         );
         assert!(!text.contains("〔"), "{text}");
         assert!(!text.contains("<code>〔"));
-        assert!(text.contains("<i>Aozora Hikari</i>"));
+        assert!(text.contains("<i>✨ Aozora Hikari</i>"), "{text}");
         assert!(text.contains(
             "profile_birth:1999-12-07 · fav_card_age:27 · profile_height:153 cm · fav_seg_cup:D · detail_birthplace:愛知県"
         ));
@@ -712,7 +712,7 @@ mod tests {
         );
         let first = text.lines().next().unwrap();
         assert_eq!(
-            first, "<b>A &amp; &lt;B&gt;</b>  <i>fav_position:1/1</i>",
+            first, "<b>👩 A &amp; &lt;B&gt;</b>  <i>fav_position:1/1</i>",
             "{text}"
         );
         // An empty position translation drops the italic position entirely.
@@ -736,7 +736,7 @@ mod tests {
         );
         assert_eq!(
             text.lines().next().unwrap(),
-            "<b>A &amp; &lt;B&gt;</b>",
+            "<b>👩 A &amp; &lt;B&gt;</b>",
             "{text}"
         );
         assert!(text.contains("<i>fav_card_badge_new_work:2</i>"), "{text}");

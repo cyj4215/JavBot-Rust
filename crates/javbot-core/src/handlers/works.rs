@@ -52,14 +52,14 @@ fn build_work_detail(work: &JavBusWork, t: TranslateFn<'_>, series_name: Option<
     let title = work.title.trim();
     if !title_cn.is_empty() {
         parts.push(format!(
-            "<b>{}</b>",
+            "<b>🎬 {}</b>",
             escape_html(&take_chars(title_cn, 160))
         ));
     }
     if !title.is_empty() && title != title_cn {
         let escaped = escape_html(&take_chars(title, 160));
         if title_cn.is_empty() {
-            parts.push(format!("<b>{escaped}</b>"));
+            parts.push(format!("<b>🎬 {escaped}</b>"));
         } else {
             parts.push(escaped);
         }
@@ -121,7 +121,7 @@ fn build_works_page(
     let total_label = total.to_string();
     let works_page = t("works_page", &[&idx_label, &total_label]);
     let mut caption_parts = vec![
-        format!("<b>{}</b>", escape_html(star_name)),
+        format!("<b>🎬 {}</b>", escape_html(star_name)),
         format!("<i>{}</i>", works_page),
     ];
     if !title.is_empty() {
@@ -706,13 +706,13 @@ mod tests {
     fn tf(key: &str, args: &[&str]) -> String {
         let template = match key {
             "tag_work" => "作品详情",
-            "work_length" => "<b>时长</b>  {} 分钟",
-            "work_score" => "<b>评分</b>  {}",
-            "work_stars" => "<b>主演</b>  {}",
-            "work_tags" => "<b>标签</b>  {}",
-            "work_series" => "<b>系列</b>  {}",
-            "work_code" => "<b>番号</b>  {}",
-            "work_released" => "<b>发售</b>  {}",
+            "work_length" => "⏱️ <b>时长</b>  {} 分钟",
+            "work_score" => "⭐ <b>评分</b>  {}",
+            "work_stars" => "👥 <b>主演</b>  {}",
+            "work_tags" => "🏷️ <b>标签</b>  {}",
+            "work_series" => "📺 <b>系列</b>  {}",
+            "work_code" => "🆔 <b>番号</b>  {}",
+            "work_released" => "📅 <b>发售</b>  {}",
             "work_date_unknown" => "未知日期",
             other => other,
         };
@@ -735,13 +735,13 @@ mod tests {
         };
         let detail = build_work_detail(&work, &tf, Some("A & <B> Series"));
         assert!(
-            detail.contains("<b>系列</b>  A &amp; &lt;B&gt; Series"),
+            detail.contains("📺 <b>系列</b>  A &amp; &lt;B&gt; Series"),
             "detail={detail}"
         );
         let long = "系".repeat(120);
         let truncated = build_work_detail(&work, &tf, Some(&long));
         assert!(
-            truncated.contains(&format!("<b>系列</b>  {}", "系".repeat(80))),
+            truncated.contains(&format!("📺 <b>系列</b>  {}", "系".repeat(80))),
             "truncated={truncated}"
         );
         assert!(!truncated.contains(&"系".repeat(81)));

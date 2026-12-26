@@ -28,7 +28,7 @@ Rich HTML 可用块级标签：`<h1>`–`<h6>`、`<p>`、`<footer>`、`<hr/>`、
 
 仍然必须保持的既有契约（AGENTS.md / docs/parity.md）：回调 token 格式、`nav:` 白名单、
 `favnow`/`unfavnow` 单次消费、2×2 主菜单四入口、命令集合、三份 locale key 集合一致、
-消息正文 ≤ 4096 字符、照片 caption ≤ 1024 字符、无装饰 emoji、所有外部文本先
+消息正文 ≤ 4096 字符、照片 caption ≤ 1024 字符、所有外部文本先
 `escape_html` / `escape_html_attr`、SQLite 与缓存布局、推送/汇总/报告逻辑。
 
 ## 2. 视觉系统
@@ -42,7 +42,7 @@ Rich HTML 可用块级标签：`<h1>`–`<h6>`、`<p>`、`<footer>`、`<hr/>`、
 3. **内容**：事实、条目、表格；分节时用 `<h4>` 小标题或每节独立 `<p>`。
 4. **页脚**：来源、时间、页码、补充提示放 `<footer>`；每张卡最多一块 footer，且放在最后。
 5. **操作**：动作全部交给 inline keyboard；正文里的 `<code>` 只用于番号、命令、磁力串。
-6. 不用 `—` 分隔线块、不用 emoji、不用装饰性括号标签；保留现有 `01`/`02` 编号条目
+6. 不用 `—` 分隔线块、不用装饰性括号标签（2026-12-26 第二轮起恢复克制的语义 emoji，见文末「2026-12-26 调整」）；保留现有 `01`/`02` 编号条目
    （榜单回复序号、汇总分组、历史都依赖它）。
 
 ### 2.2 两种渲染模式
@@ -207,3 +207,13 @@ pub fn rich_to_basic_html(html: &str) -> String  // 降级用：h3/h4→b，p/br
 4. **任务 4 — 文档**：重写 DESIGN.md 设计系统；更新 AGENTS.md 界面约定、
    docs/architecture.md、docs/parity.md（记录研究与验证结果）；README/PRODUCT 如有
    UI 描述一并同步。
+
+
+---
+
+## 2026-12-26 调整（第二轮，现行）
+
+- 恢复克制的语义 emoji：每张卡片标题 / 元信息标签 / 状态与结果行前 1 个语义 emoji，同一 emoji 三语一致；不堆叠，不用于导航按钮（返回/主菜单/翻页/排序）。对照表见 `DESIGN.md`「语义 emoji 约定」。
+- 可复制性修正：Rich Messages 的 `<code>` 不支持点按复制；含人名、番号、磁力串、日志、查询词等可复制字段的卡片改用普通 HTML（`sendMessage(parse_mode: HTML)` / `SessionForm::Text` / `show_text` / caption），包括排行榜、磁力摘要、每日汇总、3 日收藏报告、管理健康页、资料卡/作品页/详情/收藏卡/即时推送/搜索未找到。统计表数值改为纯文本，不再用 `<code>`。
+- 照片 caption 仍为普通 HTML；仍走 Rich 的仅为纯展示文字卡（主菜单/发现/收藏/搜索输入页/磁力引导/帮助/设置/统计/历史/系列订阅/发现/状态卡）。
+- 三语 locale 仍为 391 键、key 集合一致；既有文案只加 emoji 前缀（`bot_welcome` 首句前 `👋 `、`bot_started` 前 `🚀 `、`search_no_result` 改为 `<b>❌ 未找到</b>  <code>{}</code>`、`settings_language`/`settings_push` 前缀加在 `<b>` 前、`history_empty` 两段分别 `🕘 `/`💡 `）。

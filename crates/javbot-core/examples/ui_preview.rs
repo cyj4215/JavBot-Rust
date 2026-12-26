@@ -8,6 +8,10 @@ use javbot_core::formatters::{
     format_magnet_summary, format_profile, format_push_notification, format_rankings,
     render_favorite_card,
 };
+use javbot_core::handlers::common::{
+    collection_view, discover_view, help_text, magnet_prompt, menu_text, search_prompt,
+    settings_view, startup_message_text,
+};
 use javbot_core::models::{
     ActorSearchResult, ActressProfile, FavoriteEntry, MagnetLink, MergedWork, SocialLink, WikiExtra,
 };
@@ -334,5 +338,98 @@ fn main() {
         ];
         let rank_text = format_rankings(&stars, 1, 20, &t, "rank");
         println!("{rank_text}");
+
+        println!("\n================ {lang} STARTUP MESSAGE ================\n");
+        println!("{}", startup_message_text(&i18n, "1.1.0", lang));
+    }
+
+    let dir = std::env::temp_dir().join(format!("javbot-ui-preview-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Subprocess-free: build an AppState from a minimal in-memory config.
+    let cfg = build_preview_config(dir.join("ui-preview.db"));
+    for lang in ["zh_CN", "en_US", "ja_JP"] {
+        rt.block_on(async {
+            let state = javbot_core::app::AppState::build(cfg.clone())
+                .await
+                .expect("preview state");
+            state.favorites.sync_user(1, None, None, None).await;
+            state.favorites.set_user_language(1, lang).await;
+            println!("\n================ {lang} MENU ================\n");
+            println!("{}", menu_text(&state, lang));
+            for (name, (text, kb)) in [
+                ("DISCOVER", discover_view(&state, lang)),
+                ("COLLECTION", collection_view(&state, lang)),
+                ("SEARCH PROMPT", search_prompt(&state, lang)),
+                ("MAGNET PROMPT", magnet_prompt(&state, lang)),
+            ] {
+                println!("\n================ {lang} {name} ================\n");
+                println!("{text}");
+                println!(
+                    "-- buttons: {:?}",
+                    kb.inline_keyboard
+                        .iter()
+                        .map(|r| r.iter().map(|b| b.text.clone()).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                );
+            }
+            println!("\n================ {lang} HELP ================\n");
+            println!("{}", help_text(&state, lang));
+            println!("\n================ {lang} SETTINGS ================\n");
+            let (text, kb) = settings_view(&state, 1, lang).await;
+            println!("{text}");
+            println!(
+                "-- buttons: {:?}",
+                kb.inline_keyboard
+                    .iter()
+                    .map(|r| r.iter().map(|b| b.text.clone()).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            );
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn build_preview_config(sqlite_path: std::path::PathBuf) -> javbot_core::config::BotConfig {
+    javbot_core::config::BotConfig {
+        token: "preview-token".to_string(),
+        proxy_addr: String::new(),
+        sqlite_path: sqlite_path.to_string_lossy().into_owned(),
+        latest_limit: 5,
+        top_limit: 5,
+        send_latest_covers: true,
+        latest_cover_limit: 3,
+        magnet_limit: 5,
+        magnet_timeout: 20,
+        magnet_cache_ttl: 300,
+        magnet_source_timeout: 8,
+        magnet_total_timeout: 18,
+        magnet_stale_ttl: 86400,
+        profile_cache_ttl: 1800,
+        uncensored: false,
+        allowed_user_ids: Default::default(),
+        push_check_interval: 3600,
+        push_enabled_global: false,
+        push_batch_delay: 5,
+        push_digest_enabled: true,
+        push_digest_interval: 86400,
+        push_magnet_check_interval: 14400,
+        push_magnet_watch_ttl: 604800,
+        push_quiet_enabled: true,
+        push_quiet_start: 23,
+        push_quiet_end: 8,
+        display_tz: "Asia/Tokyo".to_string(),
+        admin_user_id: None,
+        log_level: "INFO".to_string(),
+        i18n_default_language: "zh_CN".to_string(),
+        rank_limit_default: 20,
+        rank_page_default: 1,
+        rank_cache_ttl: 900,
+        rank_feature_avatars: false,
+        rank_avatar_limit: 3,
     }
 }

@@ -621,7 +621,7 @@ async fn send_digest_message_inner(
     guard_check(guard).await?;
     state
         .telegram
-        .send_card(user_id, &text, Some(&keyboard))
+        .send_message(user_id, &text, Some("HTML"), Some(&keyboard), true)
         .await
         .map_err(PushSendError::from)
 }
@@ -980,7 +980,7 @@ mod tests {
             .find(|(m, _)| m == "sendRichMessage")
             .expect("rich send");
         let html = sent.1["rich_message"]["html"].as_str().unwrap();
-        assert!(html.starts_with("<h3>推送</h3>"), "{html}");
+        assert!(html.starts_with("<h3>📬 推送</h3>"), "{html}");
         assert!(
             html.contains("<p>用法：<code>/push [on|digest|off]</code></p>"),
             "{html}"
@@ -1007,7 +1007,7 @@ mod tests {
             .find(|(m, _)| m == "sendRichMessage")
             .expect("rich send");
         let html = sent.1["rich_message"]["html"].as_str().unwrap();
-        assert!(html.starts_with("<h3>推送</h3>"), "{html}");
+        assert!(html.starts_with("<h3>📬 推送</h3>"), "{html}");
         assert!(html.contains("<p>"), "{html}");
         assert!(!html.contains("〔"), "{html}");
         assert_eq!(state.favorites.get_push_settings(7).await.push_mode, "off");
