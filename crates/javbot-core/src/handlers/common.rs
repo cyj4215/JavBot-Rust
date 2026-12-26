@@ -1157,293 +1157,6 @@ pub async fn dispatch_update(state: Arc<AppState>, update: Update) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_hides_retired_standalone_magnet_commands() {
-        for locale in ["zh_CN", "en_US", "ja_JP"] {
-            let names: Vec<String> = commands_for(locale)
-                .into_iter()
-                .map(|command| command.command)
-                .collect();
-            for retired in ["search", "magnet", "m"] {
-                assert!(
-                    !names.iter().any(|name| name == retired),
-                    "{locale} catalog still lists {retired}: {names:?}"
-                );
-            }
-            for present in [
-                "start",
-                "help",
-                "s",
-                "rank",
-                "rookie",
-                "history",
-                "favlatest",
-            ] {
-                assert!(
-                    names.iter().any(|name| name == present),
-                    "{locale} catalog missing {present}: {names:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn startup_message_does_not_advertise_retired_magnet_commands() {
-        for lang in ["zh_CN", "en_US", "ja_JP"] {
-            let i18n = I18nService::new(lang);
-            let text = startup_message_text(&i18n, "1.0.0", lang);
-            for retired in ["/search", "/magnet", "/m "] {
-                assert!(
-                    !text.contains(retired),
-                    "{lang} startup message still advertises {retired}: {text}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn signed_action_prefixes_keep_contextual_magnet_actions() {
-        for prefix in ["magnet", "copymagnet", "search", "works", "workdetail"] {
-            assert!(
-                ACT_PREFIXES.contains(&prefix),
-                "contextual act prefix {prefix} must stay accepted"
-            );
-        }
-    }
-
-    fn button_styles(kb: &InlineKeyboardMarkup) -> Vec<(String, Option<String>, bool)> {
-        kb.inline_keyboard
-            .iter()
-            .flatten()
-            .map(|b| (b.text.clone(), b.style.clone(), b.disabled.is_some()))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn settings_view_disables_active_language_and_push_mode() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let cfg = crate::config::BotConfig::test_default(
-            dir.path().join("c.db").to_string_lossy().into_owned(),
-        );
-        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
-        state.favorites.set_user_language(1001, "en_US").await;
-        state.favorites.set_push_mode(1001, "off").await;
-        let (text, kb) = settings_view(&state, 1001, "en_US").await;
-        assert!(text.starts_with("<h3>Settings</h3>"), "text={text}");
-        assert!(!text.contains("〔"), "text={text}");
-        assert!(text.contains("<footer>"), "text={text}");
-        assert!(!text.contains("✓"), "no checkmark prefix: {text}");
-        // No nested block tags: nl2br_paras output is inserted as blocks directly.
-        assert!(!text.contains("<p><p>"), "nested paragraphs: {text}");
-        assert!(!text.contains("</p></p>"), "nested paragraphs: {text}");
-        // The three push-hint lines keep their italic wrapper and turn newlines into <br>.
-        assert!(
-            text.contains(
-                "<p><i>Instant: notify as soon as a new work appears<br>Daily digest: one combined message per day (favorites and series)<br>While push is on, a 3-day favorites report is sent every 3 days</i></p>"
-            ),
-            "push hint line breaks: {text}"
-        );
-        let joined = text
-            .replace("</p>\n\n", "")
-            .replace("</h3>\n\n", "")
-            .replace("</footer>", "");
-        assert!(
-            !joined.contains('\n'),
-            "raw newline inside a single block (should be <br>): {text}"
-        );
-        let rows = &kb.inline_keyboard;
-        assert_eq!(rows.len(), 4);
-        // Language row: active one disabled + success, no callback_data.
-        assert_eq!(rows[0][0].callback_data.as_deref(), Some("lang:zh_CN"));
-        assert_eq!(rows[0][0].style, None);
-        assert!(rows[0][1].disabled.is_some());
-        assert_eq!(rows[0][1].text, "English");
-        assert_eq!(rows[0][1].callback_data, None);
-        assert_eq!(rows[0][1].style.as_deref(), Some("success"));
-        assert_eq!(rows[0][2].callback_data.as_deref(), Some("lang:ja_JP"));
-        // Push-mode row: active mode disabled + success, unselected off is danger.
-        assert_eq!(
-            rows[1][0].callback_data.as_deref(),
-            Some("pushmode:instant")
-        );
-        assert_eq!(rows[1][0].style, None);
-        assert_eq!(rows[1][1].callback_data.as_deref(), Some("pushmode:digest"));
-        assert_eq!(rows[1][1].style, None);
-        assert!(rows[1][2].disabled.is_some());
-        assert_eq!(rows[1][2].callback_data, None);
-        assert_eq!(rows[1][2].style.as_deref(), Some("success"));
-        // Help/stats/back remain default.
-        let rest: Vec<_> = rows[2..]
-            .iter()
-            .flatten()
-            .map(|b| button_styles(&InlineKeyboardMarkup::new(vec![vec![b.clone()]])))
-            .collect();
-        for row in rest {
-            assert!(row[0].1.is_none() && !row[0].2, "default button expected");
-        }
-
-        // User 1002 has no stored mode: effective default is "instant".
-        let (_, kb) = settings_view(&state, 1002, "zh_CN").await;
-        let rows = &kb.inline_keyboard;
-        assert!(rows[0][0].disabled.is_some());
-        assert_eq!(rows[0][0].style.as_deref(), Some("success"));
-        assert_eq!(rows[0][1].callback_data.as_deref(), Some("lang:en_US"));
-        assert!(rows[1][0].disabled.is_some());
-        assert_eq!(rows[1][0].style.as_deref(), Some("success"));
-        assert_eq!(rows[1][0].callback_data, None);
-        assert_eq!(rows[1][1].callback_data.as_deref(), Some("pushmode:digest"));
-        assert_eq!(rows[1][1].style, None);
-        assert_eq!(rows[1][2].callback_data.as_deref(), Some("pushmode:off"));
-        assert_eq!(rows[1][2].style.as_deref(), Some("danger"));
-    }
-
-    #[tokio::test]
-    async fn rich_views_never_nest_paragraph_blocks_in_any_locale() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let cfg = crate::config::BotConfig::test_default(
-            dir.path().join("c.db").to_string_lossy().into_owned(),
-        );
-        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
-        for lang in ["zh_CN", "en_US", "ja_JP"] {
-            let (search, _) = search_prompt(&state, lang);
-            let (magnet, _) = magnet_prompt(&state, lang);
-            let (settings, _) = settings_view(&state, 991, lang).await;
-            let help = help_text(&state, lang);
-            let menu = menu_text(&state, lang);
-            let (discover, _) = discover_view(&state, lang);
-            let (collection, _) = collection_view(&state, lang);
-            for (name, html) in [
-                ("search", &search),
-                ("magnet", &magnet),
-                ("settings", &settings),
-                ("help", &help),
-                ("menu", &menu),
-                ("discover", &discover),
-                ("collection", &collection),
-            ] {
-                assert!(
-                    !html.contains("<p><p>") && !html.contains("</p></p>"),
-                    "{lang} {name} has nested paragraphs: {html}"
-                );
-                // Every block is a known Rich block tag; no raw newline survives inside a block.
-                let joined = html
-                    .replace("</p>\n\n", "")
-                    .replace("</h3>\n\n", "")
-                    .replace("</h4>\n\n", "")
-                    .replace("</details>\n\n", "")
-                    .replace("</footer>", "");
-                assert!(
-                    !joined.contains('\n'),
-                    "{lang} {name} keeps raw newline inside a block: {html}"
-                );
-            }
-            // Multi-line settings push hint keeps italic and uses <br> between lines.
-            assert!(
-                settings.contains("<p><i>")
-                    && settings.contains("<br>")
-                    && settings.contains("</i></p>"),
-                "{lang} settings push hint: {settings}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn menu_and_navigation_views_use_v3_rich_blocks() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let cfg = crate::config::BotConfig::test_default(
-            dir.path().join("c.db").to_string_lossy().into_owned(),
-        );
-        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
-
-        let menu = menu_text(&state, "zh_CN");
-        assert_eq!(
-            menu,
-            "<h3>主菜单</h3>\n\n<p>欢迎回来。女优资料、作品、磁力与收藏，都在这里。<br>发送女优名开始查询；磁力在作品卡片里。</p>"
-        );
-        let kb = menu_keyboard(&state, "zh_CN");
-        assert_eq!(
-            kb.inline_keyboard[0][0].callback_data.as_deref(),
-            Some("nav:page:search")
-        );
-        assert_eq!(kb.inline_keyboard[0][0].style.as_deref(), Some("primary"));
-        for b in kb
-            .inline_keyboard
-            .iter()
-            .flatten()
-            .filter(|b| b.text != t(&state, "zh_CN", "menu_search_actress"))
-        {
-            assert!(
-                b.style.is_none(),
-                "only search should be primary: {:?}",
-                b.text
-            );
-        }
-        assert!(!menu.contains("〔"));
-
-        let (discover, _) = discover_view(&state, "en_US");
-        assert!(discover.starts_with("<h3>Discover</h3>"), "{discover}");
-        assert!(discover.contains("<p><i>"), "{discover}");
-        assert!(!discover.contains("〔"), "{discover}");
-        let (collection, _) = collection_view(&state, "en_US");
-        assert!(
-            collection.starts_with("<h3>Collection</h3>"),
-            "{collection}"
-        );
-        assert!(collection.contains("<p><i>"), "{collection}");
-
-        let help = help_text(&state, "zh_CN");
-        assert!(help.starts_with("<h3>使用帮助</h3>"), "{help}");
-        assert!(
-            help.contains("<details open><summary>查询</summary>"),
-            "{help}"
-        );
-        assert!(help.contains("<details><summary>发现</summary>"), "{help}");
-        assert!(help.contains("<details><summary>收藏</summary>"), "{help}");
-        assert!(help.contains("<details><summary>更多</summary>"), "{help}");
-        assert!(
-            help.contains("<footer>") && help.ends_with("</footer>"),
-            "{help}"
-        );
-        assert!(help.contains("</footer>") && help.matches("<footer>").count() == 1);
-        assert!(!help.contains("〔 帮助 〕"), "{help}");
-
-        let (search, _) = search_prompt(&state, "zh_CN");
-        assert!(
-            search.starts_with("<h3>搜索女优</h3>") || search.starts_with("<h3>"),
-            "{search}"
-        );
-        assert!(search.contains("<footer>"), "{search}");
-        assert!(!search.contains("〔"), "{search}");
-        assert!(!search.contains("<p><p>"), "nested paragraphs: {search}");
-        assert!(!search.contains("</p></p>"), "nested paragraphs: {search}");
-        assert!(
-            search.contains(
-                "<p>发送女优名字进行查询，例如：<br>三上悠亚<br>明日花キララ<br>Yua Mikami</p>"
-            ),
-            "search_actress lines should join with <br>: {search}"
-        );
-
-        let (magnet, kb) = magnet_prompt(&state, "zh_CN");
-        assert!(
-            magnet.starts_with("<h3>磁力搜索已移到作品卡片</h3>"),
-            "{magnet}"
-        );
-        assert!(!magnet.contains("<p><p>"), "nested paragraphs: {magnet}");
-        assert!(!magnet.contains("</p></p>"), "nested paragraphs: {magnet}");
-        assert!(
-            magnet.contains("<p>现在不单独开放磁力搜索。</p><p>先查询女优"),
-            "magnet_retired_body paragraphs: {magnet}"
-        );
-        assert!(!magnet.contains("〔"), "{magnet}");
-        assert_eq!(kb.inline_keyboard[0][0].style.as_deref(), Some("primary"));
-        assert!(kb.inline_keyboard[0][1].style.is_none());
-    }
-}
-
-#[cfg(test)]
 mod rich_send_tests {
     use super::*;
     use crate::config::BotConfig;
@@ -1856,5 +1569,292 @@ mod rich_send_tests {
             json!({"html": "<h3>T</h3><p>B</p>", "skip_entity_detection": true})
         );
         assert_eq!(calls[1].1["chat_id"], json!(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_hides_retired_standalone_magnet_commands() {
+        for locale in ["zh_CN", "en_US", "ja_JP"] {
+            let names: Vec<String> = commands_for(locale)
+                .into_iter()
+                .map(|command| command.command)
+                .collect();
+            for retired in ["search", "magnet", "m"] {
+                assert!(
+                    !names.iter().any(|name| name == retired),
+                    "{locale} catalog still lists {retired}: {names:?}"
+                );
+            }
+            for present in [
+                "start",
+                "help",
+                "s",
+                "rank",
+                "rookie",
+                "history",
+                "favlatest",
+            ] {
+                assert!(
+                    names.iter().any(|name| name == present),
+                    "{locale} catalog missing {present}: {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_message_does_not_advertise_retired_magnet_commands() {
+        for lang in ["zh_CN", "en_US", "ja_JP"] {
+            let i18n = I18nService::new(lang);
+            let text = startup_message_text(&i18n, "1.0.0", lang);
+            for retired in ["/search", "/magnet", "/m "] {
+                assert!(
+                    !text.contains(retired),
+                    "{lang} startup message still advertises {retired}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_action_prefixes_keep_contextual_magnet_actions() {
+        for prefix in ["magnet", "copymagnet", "search", "works", "workdetail"] {
+            assert!(
+                ACT_PREFIXES.contains(&prefix),
+                "contextual act prefix {prefix} must stay accepted"
+            );
+        }
+    }
+
+    fn button_styles(kb: &InlineKeyboardMarkup) -> Vec<(String, Option<String>, bool)> {
+        kb.inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| (b.text.clone(), b.style.clone(), b.disabled.is_some()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn settings_view_disables_active_language_and_push_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = crate::config::BotConfig::test_default(
+            dir.path().join("c.db").to_string_lossy().into_owned(),
+        );
+        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
+        state.favorites.set_user_language(1001, "en_US").await;
+        state.favorites.set_push_mode(1001, "off").await;
+        let (text, kb) = settings_view(&state, 1001, "en_US").await;
+        assert!(text.starts_with("<h3>Settings</h3>"), "text={text}");
+        assert!(!text.contains("〔"), "text={text}");
+        assert!(text.contains("<footer>"), "text={text}");
+        assert!(!text.contains("✓"), "no checkmark prefix: {text}");
+        // No nested block tags: nl2br_paras output is inserted as blocks directly.
+        assert!(!text.contains("<p><p>"), "nested paragraphs: {text}");
+        assert!(!text.contains("</p></p>"), "nested paragraphs: {text}");
+        // The three push-hint lines keep their italic wrapper and turn newlines into <br>.
+        assert!(
+            text.contains(
+                "<p><i>Instant: notify as soon as a new work appears<br>Daily digest: one combined message per day (favorites and series)<br>While push is on, a 3-day favorites report is sent every 3 days</i></p>"
+            ),
+            "push hint line breaks: {text}"
+        );
+        let joined = text
+            .replace("</p>\n\n", "")
+            .replace("</h3>\n\n", "")
+            .replace("</footer>", "");
+        assert!(
+            !joined.contains('\n'),
+            "raw newline inside a single block (should be <br>): {text}"
+        );
+        let rows = &kb.inline_keyboard;
+        assert_eq!(rows.len(), 4);
+        // Language row: active one disabled + success, no callback_data.
+        assert_eq!(rows[0][0].callback_data.as_deref(), Some("lang:zh_CN"));
+        assert_eq!(rows[0][0].style, None);
+        assert!(rows[0][1].disabled.is_some());
+        assert_eq!(rows[0][1].text, "English");
+        assert_eq!(rows[0][1].callback_data, None);
+        assert_eq!(rows[0][1].style.as_deref(), Some("success"));
+        assert_eq!(rows[0][2].callback_data.as_deref(), Some("lang:ja_JP"));
+        // Push-mode row: active mode disabled + success, unselected off is danger.
+        assert_eq!(
+            rows[1][0].callback_data.as_deref(),
+            Some("pushmode:instant")
+        );
+        assert_eq!(rows[1][0].style, None);
+        assert_eq!(rows[1][1].callback_data.as_deref(), Some("pushmode:digest"));
+        assert_eq!(rows[1][1].style, None);
+        assert!(rows[1][2].disabled.is_some());
+        assert_eq!(rows[1][2].callback_data, None);
+        assert_eq!(rows[1][2].style.as_deref(), Some("success"));
+        // Help/stats/back remain default.
+        let rest: Vec<_> = rows[2..]
+            .iter()
+            .flatten()
+            .map(|b| button_styles(&InlineKeyboardMarkup::new(vec![vec![b.clone()]])))
+            .collect();
+        for row in rest {
+            assert!(row[0].1.is_none() && !row[0].2, "default button expected");
+        }
+
+        // User 1002 has no stored mode: effective default is "instant".
+        let (_, kb) = settings_view(&state, 1002, "zh_CN").await;
+        let rows = &kb.inline_keyboard;
+        assert!(rows[0][0].disabled.is_some());
+        assert_eq!(rows[0][0].style.as_deref(), Some("success"));
+        assert_eq!(rows[0][1].callback_data.as_deref(), Some("lang:en_US"));
+        assert!(rows[1][0].disabled.is_some());
+        assert_eq!(rows[1][0].style.as_deref(), Some("success"));
+        assert_eq!(rows[1][0].callback_data, None);
+        assert_eq!(rows[1][1].callback_data.as_deref(), Some("pushmode:digest"));
+        assert_eq!(rows[1][1].style, None);
+        assert_eq!(rows[1][2].callback_data.as_deref(), Some("pushmode:off"));
+        assert_eq!(rows[1][2].style.as_deref(), Some("danger"));
+    }
+
+    #[tokio::test]
+    async fn rich_views_never_nest_paragraph_blocks_in_any_locale() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = crate::config::BotConfig::test_default(
+            dir.path().join("c.db").to_string_lossy().into_owned(),
+        );
+        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
+        for lang in ["zh_CN", "en_US", "ja_JP"] {
+            let (search, _) = search_prompt(&state, lang);
+            let (magnet, _) = magnet_prompt(&state, lang);
+            let (settings, _) = settings_view(&state, 991, lang).await;
+            let help = help_text(&state, lang);
+            let menu = menu_text(&state, lang);
+            let (discover, _) = discover_view(&state, lang);
+            let (collection, _) = collection_view(&state, lang);
+            for (name, html) in [
+                ("search", &search),
+                ("magnet", &magnet),
+                ("settings", &settings),
+                ("help", &help),
+                ("menu", &menu),
+                ("discover", &discover),
+                ("collection", &collection),
+            ] {
+                assert!(
+                    !html.contains("<p><p>") && !html.contains("</p></p>"),
+                    "{lang} {name} has nested paragraphs: {html}"
+                );
+                // Every block is a known Rich block tag; no raw newline survives inside a block.
+                let joined = html
+                    .replace("</p>\n\n", "")
+                    .replace("</h3>\n\n", "")
+                    .replace("</h4>\n\n", "")
+                    .replace("</details>\n\n", "")
+                    .replace("</footer>", "");
+                assert!(
+                    !joined.contains('\n'),
+                    "{lang} {name} keeps raw newline inside a block: {html}"
+                );
+            }
+            // Multi-line settings push hint keeps italic and uses <br> between lines.
+            assert!(
+                settings.contains("<p><i>")
+                    && settings.contains("<br>")
+                    && settings.contains("</i></p>"),
+                "{lang} settings push hint: {settings}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn menu_and_navigation_views_use_v3_rich_blocks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = crate::config::BotConfig::test_default(
+            dir.path().join("c.db").to_string_lossy().into_owned(),
+        );
+        let state = crate::app::AppState::new_for_test(cfg).await.unwrap();
+
+        let menu = menu_text(&state, "zh_CN");
+        assert_eq!(
+            menu,
+            "<h3>主菜单</h3>\n\n<p>欢迎回来。女优资料、作品、磁力与收藏，都在这里。<br>发送女优名开始查询；磁力在作品卡片里。</p>"
+        );
+        let kb = menu_keyboard(&state, "zh_CN");
+        assert_eq!(
+            kb.inline_keyboard[0][0].callback_data.as_deref(),
+            Some("nav:page:search")
+        );
+        assert_eq!(kb.inline_keyboard[0][0].style.as_deref(), Some("primary"));
+        for b in kb
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter(|b| b.text != t(&state, "zh_CN", "menu_search_actress"))
+        {
+            assert!(
+                b.style.is_none(),
+                "only search should be primary: {:?}",
+                b.text
+            );
+        }
+        assert!(!menu.contains("〔"));
+
+        let (discover, _) = discover_view(&state, "en_US");
+        assert!(discover.starts_with("<h3>Discover</h3>"), "{discover}");
+        assert!(discover.contains("<p><i>"), "{discover}");
+        assert!(!discover.contains("〔"), "{discover}");
+        let (collection, _) = collection_view(&state, "en_US");
+        assert!(
+            collection.starts_with("<h3>Collection</h3>"),
+            "{collection}"
+        );
+        assert!(collection.contains("<p><i>"), "{collection}");
+
+        let help = help_text(&state, "zh_CN");
+        assert!(help.starts_with("<h3>使用帮助</h3>"), "{help}");
+        assert!(
+            help.contains("<details open><summary>查询</summary>"),
+            "{help}"
+        );
+        assert!(help.contains("<details><summary>发现</summary>"), "{help}");
+        assert!(help.contains("<details><summary>收藏</summary>"), "{help}");
+        assert!(help.contains("<details><summary>更多</summary>"), "{help}");
+        assert!(
+            help.contains("<footer>") && help.ends_with("</footer>"),
+            "{help}"
+        );
+        assert!(help.contains("</footer>") && help.matches("<footer>").count() == 1);
+        assert!(!help.contains("〔 帮助 〕"), "{help}");
+
+        let (search, _) = search_prompt(&state, "zh_CN");
+        assert!(
+            search.starts_with("<h3>搜索女优</h3>") || search.starts_with("<h3>"),
+            "{search}"
+        );
+        assert!(search.contains("<footer>"), "{search}");
+        assert!(!search.contains("〔"), "{search}");
+        assert!(!search.contains("<p><p>"), "nested paragraphs: {search}");
+        assert!(!search.contains("</p></p>"), "nested paragraphs: {search}");
+        assert!(
+            search.contains(
+                "<p>发送女优名字进行查询，例如：<br>三上悠亚<br>明日花キララ<br>Yua Mikami</p>"
+            ),
+            "search_actress lines should join with <br>: {search}"
+        );
+
+        let (magnet, kb) = magnet_prompt(&state, "zh_CN");
+        assert!(
+            magnet.starts_with("<h3>磁力搜索已移到作品卡片</h3>"),
+            "{magnet}"
+        );
+        assert!(!magnet.contains("<p><p>"), "nested paragraphs: {magnet}");
+        assert!(!magnet.contains("</p></p>"), "nested paragraphs: {magnet}");
+        assert!(
+            magnet.contains("<p>现在不单独开放磁力搜索。</p><p>先查询女优"),
+            "magnet_retired_body paragraphs: {magnet}"
+        );
+        assert!(!magnet.contains("〔"), "{magnet}");
+        assert_eq!(kb.inline_keyboard[0][0].style.as_deref(), Some("primary"));
+        assert!(kb.inline_keyboard[0][1].style.is_none());
     }
 }

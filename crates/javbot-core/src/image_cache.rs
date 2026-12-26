@@ -23,64 +23,6 @@ pub fn is_valid_image_bytes(data: &[u8]) -> bool {
         || data.starts_with(b"GIF89a")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_image_magic_bytes() {
-        assert!(!is_valid_image_bytes(b""));
-        assert!(!is_valid_image_bytes(b"<html>blocked</html>"));
-        assert!(is_valid_image_bytes(b"\xff\xd8\xff\xe0rest"));
-        assert!(is_valid_image_bytes(b"\x89PNG\r\n\x1a\nrest"));
-        assert!(is_valid_image_bytes(b"GIF89arest"));
-        assert!(is_valid_image_bytes(b"RIFF1234WEBPrest"));
-        assert!(!is_valid_image_bytes(b"RIFF1234AVI "));
-    }
-
-    #[tokio::test]
-    async fn download_updates_images_source_health() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let mut png = vec![0u8; 600];
-        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let body = png.clone();
-        let server = tokio::spawn(async move {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let mut request = [0u8; 2048];
-            let _ = stream.read(&mut request).await;
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(header.as_bytes()).await;
-            let _ = stream.write_all(&body).await;
-            let _ = stream.shutdown().await;
-        });
-        let url = format!("http://{addr}/cover.png");
-        let downloaded = download_with_reqwest(&url, "", 5).await.unwrap();
-        assert_eq!(downloaded.len(), 600);
-        let ok_entry = crate::health::source_snapshot()
-            .into_iter()
-            .find(|entry| entry.source == "images")
-            .expect("images status recorded");
-        assert!(ok_entry.error.is_none());
-        server.abort();
-
-        assert!(download_with_reqwest("not-a-url", "", 1).await.is_none());
-        let failed_entry = crate::health::source_snapshot()
-            .into_iter()
-            .find(|entry| entry.source == "images")
-            .expect("images failure recorded");
-        assert!(failed_entry.error.is_some());
-    }
-}
-
 fn referer_for(url: &str) -> String {
     let host = url::Url::parse(url)
         .ok()
@@ -370,4 +312,62 @@ pub struct CoverCacheStats {
     pub disk_entries: usize,
     pub disk_bytes: i64,
     pub max_bytes: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_image_magic_bytes() {
+        assert!(!is_valid_image_bytes(b""));
+        assert!(!is_valid_image_bytes(b"<html>blocked</html>"));
+        assert!(is_valid_image_bytes(b"\xff\xd8\xff\xe0rest"));
+        assert!(is_valid_image_bytes(b"\x89PNG\r\n\x1a\nrest"));
+        assert!(is_valid_image_bytes(b"GIF89arest"));
+        assert!(is_valid_image_bytes(b"RIFF1234WEBPrest"));
+        assert!(!is_valid_image_bytes(b"RIFF1234AVI "));
+    }
+
+    #[tokio::test]
+    async fn download_updates_images_source_health() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut png = vec![0u8; 600];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = png.clone();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        });
+        let url = format!("http://{addr}/cover.png");
+        let downloaded = download_with_reqwest(&url, "", 5).await.unwrap();
+        assert_eq!(downloaded.len(), 600);
+        let ok_entry = crate::health::source_snapshot()
+            .into_iter()
+            .find(|entry| entry.source == "images")
+            .expect("images status recorded");
+        assert!(ok_entry.error.is_none());
+        server.abort();
+
+        assert!(download_with_reqwest("not-a-url", "", 1).await.is_none());
+        let failed_entry = crate::health::source_snapshot()
+            .into_iter()
+            .find(|entry| entry.source == "images")
+            .expect("images failure recorded");
+        assert!(failed_entry.error.is_some());
+    }
 }
